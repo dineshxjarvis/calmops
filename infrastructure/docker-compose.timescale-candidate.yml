@@ -1,0 +1,39 @@
+name: calmops-timescale-validation
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.32.1-pg17@sha256:e49b646d5accd64a9c9f672f314093cfb10476316b45a873d237cdf9ef0fe087
+    platform: linux/amd64
+    container_name: calmops-timescale-candidate
+    restart: "no"
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: calmops_candidate_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/candidate_pg_password
+    secrets:
+      - candidate_pg_password
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - candidate_data:/var/lib/postgresql/data
+    networks:
+      - candidate
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  candidate_data:
+    name: infrastructure_timescale_candidate_data
+
+networks:
+  candidate:
+    name: calmops-timescale-validation_net
+    driver: bridge
+
+secrets:
+  candidate_pg_password:
+    file: ${CALMOPS_CANDIDATE_PASSWORD_FILE:?Set CALMOPS_CANDIDATE_PASSWORD_FILE to a private password file outside the repository}

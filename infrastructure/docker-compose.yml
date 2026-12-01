@@ -1,0 +1,55 @@
+services:
+  postgres:
+    profiles:
+      - legacy
+    image: postgres:17
+    container_name: calmops-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: calmops
+      POSTGRES_PASSWORD: ${CALMOPS_LEGACY_POSTGRES_PASSWORD:?Legacy PostgreSQL password is required}
+      POSTGRES_DB: calmops
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U calmops -d calmops"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: calmops-redis
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    secrets:
+      - source: redis_acl
+        target: redis-users.acl
+      - source: redis_app_password
+        target: redis_app_password
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_app_password)\" redis-cli --user calmops_app ping | grep -qx PONG",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+secrets:
+  redis_acl:
+    file: ${CALMOPS_REDIS_ACL_FILE:?Run provision-credentials.ps1 and set CALMOPS_REDIS_ACL_FILE}
+  redis_app_password:
+    file: ${CALMOPS_REDIS_APP_PASSWORD_FILE:?Run provision-credentials.ps1 and set CALMOPS_REDIS_APP_PASSWORD_FILE}
+
+volumes:
+  postgres_data:
+  redis_data:

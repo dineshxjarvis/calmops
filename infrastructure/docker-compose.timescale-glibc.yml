@@ -1,0 +1,59 @@
+name: calmops-timescale-glibc-validation
+
+services:
+  timescaledb:
+    build:
+      context: ./timescaledb
+      dockerfile: Dockerfile
+      args:
+        TS_KEY_FINGERPRINT: ${TS_KEY_FINGERPRINT:?Verified fingerprint required}
+
+    image: calmops/timescaledb:2.32.1-pg17-trixie
+    platform: linux/amd64
+    container_name: calmops-timescale-glibc-candidate
+    restart: "no"
+
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: calmops_glibc_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.utf8 --auth=scram-sha-256"
+
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=timescaledb
+
+    secrets:
+      - pg_password
+
+    ports:
+      - "127.0.0.1:5434:5432"
+
+    volumes:
+      - glibc_data:/var/lib/postgresql/data
+
+    networks:
+      - glibc_validation
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d postgres
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  glibc_data:
+    name: infrastructure_timescale_glibc_data
+
+networks:
+  glibc_validation:
+    name: calmops-timescale-glibc-validation_net
+    driver: bridge
+
+secrets:
+  pg_password:
+    file: ${CALMOPS_GLIBC_PASSWORD_FILE:?Private password file required}

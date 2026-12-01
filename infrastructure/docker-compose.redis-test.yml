@@ -1,0 +1,42 @@
+services:
+  redis-test:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: calmops-redis-test
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis-test.conf"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - redis_test_data:/data
+      - ./redis/redis-test.conf:/usr/local/etc/redis/redis-test.conf:ro
+    secrets:
+      - source: redis_test_acl
+        target: redis-users.acl
+      - source: redis_test_app_password
+        target: redis_test_app_password
+    networks:
+      - redis_test_net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_test_app_password)\" redis-cli --user calmops_app ping | grep -qx PONG",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+secrets:
+  redis_test_acl:
+    file: ${CALMOPS_REDIS_ACL_FILE:?Run provision-credentials.ps1 -Environment Test}
+  redis_test_app_password:
+    file: ${CALMOPS_REDIS_APP_PASSWORD_FILE:?Run provision-credentials.ps1 -Environment Test}
+
+volumes:
+  redis_test_data:
+    name: calmops-redis-test-data
+
+networks:
+  redis_test_net:
+    name: calmops-redis-test-net
+    driver: bridge

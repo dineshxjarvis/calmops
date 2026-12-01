@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Environment secrets
+.env
+.env.*
+*.env
+*.env.*
+credentials/
+secrets/
+*-password*.txt
+*-secret*.txt
+secret.*
+
+# Allow the example configuration
+!.env.example
+!**/.env.example
+!**/archive-keyring.gpg
+
+# IDE
+.vscode/
+
+# Logs
+*.log
+logs/
+*.out
+*.pid
+
+# Database backups and dumps
+*.dump
+*.backup
+*.bak
+*.sql.gz
+*.sqlite
+*.sqlite3
+backups/
+
+# Private keys and authentication tokens
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+id_rsa
+id_ed25519
+
+# OS
+.DS_Store
+Thumb
