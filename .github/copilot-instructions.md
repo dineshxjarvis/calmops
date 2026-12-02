@@ -5,9 +5,9 @@
 Project: CalmOps
 Description: Cost- and Risk-Aware AI-Assisted Incident Management and Controlled Recovery Platform.
 
-Current development phase: P3.5.1-08 — final foundation verification and
-architecture freeze. P3.5.1-08 is blocked on a version-aware post-migration
-readiness contract; do not start P3.5.2 until that gate is resolved.
+Current development phase: P3.5.1 — 100% COMPLETED foundation. P3.5.1-08-R4-R2
+permanently migrated both approved databases and completed the architecture
+freeze. Do not start P3.5.2 without separate approval.
 
 Backend:
 - Python 3.12.10 (verified root .venv)
@@ -44,8 +44,8 @@ PostgreSQL/TimescaleDB:
 - Host endpoint: 127.0.0.1:5434
 - Development database: calmops, PostgreSQL 17.12, TimescaleDB 2.32.1
 - Permanent test database: calmops_test; use only protected calmops_test_rw credentials.
-- Both permanent databases remain at Alembic revision 59ebb7a59cce.
-- Telemetry migration head: 3c8d9f4e6a10; tested only on run-unique disposable databases.
+- Both permanent databases are at Alembic revision 3c8d9f4e6a10.
+- Development records remain 1/1/1; permanent test records remain 0/0/0.
 - Legacy calmops-postgres remains stopped. Never start it during normal operation.
 - Separate Alpine calmops-timescale-candidate on 127.0.0.1:5433 is not an application target.
 
@@ -213,10 +213,9 @@ For every task:
 Do not implement the entire phase in one uncontrolled operation.
 
 Ask for approval before destructive changes, migrations, or infrastructure
-changes. Never apply telemetry revision `3c8d9f4e6a10` to `calmops` or
-`calmops_test` without separate explicit approval. The existing readiness SQL
-and PowerShell wrapper only validate base revision `59ebb7a59cce`; a tested
-post-migration readiness contract is required before any permanent migration.
+changes. Revision `3c8d9f4e6a10` is permanently applied to both permanent
+databases. Do not rerun, downgrade or restore it without separate approval.
+Use `Telemetry` as the normal readiness stage.
 
 ## 10. Progress reporting
 

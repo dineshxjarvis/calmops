@@ -44,6 +44,11 @@ BEGIN
         RAISE EXCEPTION 'TimescaleDB 2.32.1 is required';
     END IF;
 
+    SELECT pg_get_userbyid(datdba)
+    INTO database_owner
+    FROM pg_database
+    WHERE datname = current_database();
+
     IF (SELECT COUNT(*) FROM public.alembic_version) <> 1
        OR (SELECT version_num FROM public.alembic_version)
           IS DISTINCT FROM '59ebb7a59cce' THEN
@@ -104,9 +109,10 @@ BEGIN
         RAISE EXCEPTION 'Unexpected application index definitions';
     END IF;
 
-    expected_owner := CASE current_database()
-        WHEN 'calmops' THEN 'calmops_migrator'
-        WHEN 'calmops_test' THEN 'calmops_test_rw'
+    expected_owner := CASE
+        WHEN current_database() = 'calmops' THEN 'calmops_migrator'
+        WHEN current_database() = 'calmops_test'
+             OR database_owner = 'calmops_test_rw' THEN 'calmops_test_rw'
         ELSE 'calmops_migrator'
     END;
     IF (
@@ -153,13 +159,22 @@ BEGIN
             ) THEN
                 RAISE EXCEPTION 'MCP role has unexpected write privilege';
             END IF;
-        ELSE
+        ELSIF current_database() = 'calmops_test'
+              OR database_owner = 'calmops_test_rw' THEN
             IF has_database_privilege(
                 'calmops_mcp_ro',
                 current_database(),
                 'CONNECT'
             ) THEN
                 RAISE EXCEPTION 'MCP role must not connect to test database';
+            END IF;
+        ELSE
+            IF NOT has_database_privilege(
+                'calmops_mcp_ro',
+                current_database(),
+                'CONNECT'
+            ) THEN
+                RAISE EXCEPTION 'MCP role must connect to disposable database';
             END IF;
         END IF;
     END LOOP;

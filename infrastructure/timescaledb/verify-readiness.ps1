@@ -28,21 +28,29 @@ $Python = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 $TestEnvironmentFile = Join-Path $env:LOCALAPPDATA 'CalmOps\calmops-test.env'
 $CutoverStateFile = Join-Path $env:LOCALAPPDATA 'CalmOps\cutover-state\P3.5.1-02D-03.json'
 
+$SchemaConfiguration = switch ($SchemaStage) {
+    'Base' {
+        [pscustomobject]@{
+            ExpectedRevision = '59ebb7a59cce'
+            ReadinessSql = $ReadinessSql
+            RunApplicationRegression = $false
+        }
+    }
+    'Telemetry' {
+        [pscustomobject]@{
+            ExpectedRevision = '3c8d9f4e6a10'
+            ReadinessSql = $TelemetryReadinessSql
+            RunApplicationRegression = $true
+        }
+    }
+    default { throw 'Unsupported schema stage' }
+}
+
 if ($PrintPlan) {
-    $expectedRevision = switch ($SchemaStage) {
-        'Base'      { '59ebb7a59cce' }
-        'Telemetry' { '3c8d9f4e6a10' }
-        default     { throw 'Unsupported schema stage' }
-    }
-    $sqlPath = if ($SchemaStage -eq 'Telemetry') {
-        $TelemetryReadinessSql
-    }
-    else {
-        $ReadinessSql
-    }
     Write-Output "SchemaStage=$SchemaStage"
-    Write-Output "ExpectedRevision=$expectedRevision"
-    Write-Output "ReadinessSql=$sqlPath"
+    Write-Output "ExpectedRevision=$($SchemaConfiguration.ExpectedRevision)"
+    Write-Output "ReadinessSql=$($SchemaConfiguration.ReadinessSql)"
+    Write-Output "RunApplicationRegression=$($SchemaConfiguration.RunApplicationRegression)"
     exit 0
 }
 
@@ -183,18 +191,30 @@ function Assert-CutoverState {
 function Invoke-CandidateShell {
     param([Parameter(Mandatory)][string]$Script)
 
-    $encoded = [Convert]::ToBase64String(
-        [Text.Encoding]::UTF8.GetBytes($Script)
+    $hostScript = Join-Path $env:TEMP (
+        'calmops-readiness-' + [guid]::NewGuid().ToString('N') + '.sh'
     )
-    $launcher = 'echo ' + $encoded + ' | base64 -d | sh'
+    $containerScript = '/tmp/' + [IO.Path]::GetFileName($hostScript)
+    [IO.File]::WriteAllText(
+        $hostScript,
+        $Script,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    & docker cp $hostScript "${CandidateContainer}:${containerScript}" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $hostScript -Force -ErrorAction SilentlyContinue
+        throw 'Could not copy readiness command into the candidate container.'
+    }
     $previousPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $result = & docker exec $CandidateContainer sh -c $launcher 2>&1
+        $result = & docker exec $CandidateContainer sh $containerScript 2>&1
         $exitCode = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $previousPreference
+        & docker exec $CandidateContainer rm -f $containerScript 2>&1 | Out-Null
+        Remove-Item -LiteralPath $hostScript -Force -ErrorAction SilentlyContinue
     }
     if ($exitCode -ne 0) {
         $details = ($result | ForEach-Object { "$_" }) -join "`n"
@@ -214,14 +234,26 @@ function Invoke-CandidateSql {
         throw 'Refusing an invalid candidate database identifier.'
     }
 
-    $sql64 = [Convert]::ToBase64String(
-        [Text.Encoding]::UTF8.GetBytes($Sql)
+    $hostSql = Join-Path $env:TEMP (
+        'calmops-readiness-' + [guid]::NewGuid().ToString('N') + '.sql'
     )
-    $remoteScript = 'set -eu; export PGPASSWORD="$(cat /run/secrets/pg_password)"; printf ''%s'' ' +
-        $sql64 +
-        ' | base64 -d | psql -X -v ON_ERROR_STOP=1 -A -t -F ''|'' -h 127.0.0.1 -p 5432 -U calmops_glibc_admin -d ' +
-        $Database +
-        ' -f -'
+    $containerSql = '/tmp/' + [IO.Path]::GetFileName($hostSql)
+    [IO.File]::WriteAllText(
+        $hostSql,
+        $Sql,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    & docker cp $hostSql "${CandidateContainer}:${containerSql}" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $hostSql -Force -ErrorAction SilentlyContinue
+        throw 'Could not copy readiness SQL into the candidate container.'
+    }
+    Remove-Item -LiteralPath $hostSql -Force -ErrorAction SilentlyContinue
+
+    $remoteScript = 'set -eu; export PGPASSWORD="$(cat /run/secrets/pg_password)"; ' +
+        'psql -X -v ON_ERROR_STOP=1 -A -t -F ''|'' -h 127.0.0.1 -p 5432 ' +
+        '-U calmops_glibc_admin -d ' + $Database + ' -f ' + $containerSql + '; ' +
+        'status=$?; rm -f ' + $containerSql + '; exit $status'
 
     return Invoke-CandidateShell -Script $remoteScript
 }
@@ -341,27 +373,24 @@ function Assert-CandidateIdentity {
 function Invoke-ReadinessSql {
     param([Parameter(Mandatory)][string]$Database)
 
-    $expectedRevision = switch ($SchemaStage) {
-        'Base'      { '59ebb7a59cce' }
-        'Telemetry' { '3c8d9f4e6a10' }
-        default     { throw 'Unsupported schema stage' }
-    }
-    $sqlPath = if ($SchemaStage -eq 'Telemetry') {
-        $TelemetryReadinessSql
-    }
-    else {
-        $ReadinessSql
-    }
+    $expectedRevision = $SchemaConfiguration.ExpectedRevision
+    $sqlPath = $SchemaConfiguration.ReadinessSql
     if (-not (Test-Path -LiteralPath $sqlPath -PathType Leaf)) {
         throw "$SchemaStage readiness SQL is missing."
     }
     $sql = Get-Content -Raw -LiteralPath $sqlPath
     $output = Invoke-CandidateSql -Database $Database -Sql $sql
     if ($output -notmatch [regex]::Escape("$Database|calmops_glibc_admin|5432|17.12") -or
-        $output -notmatch [regex]::Escape($expectedRevision) -or
-        $output -notmatch 'timescaledb\|2\.32\.1' -or
-        $output -notmatch '(^|\r?\n)0(\r?\n|$)') {
+        $output -notmatch [regex]::Escape($expectedRevision)) {
         throw "Readiness output for $Database did not include expected identity or baseline values."
+    }
+    if ($SchemaStage -eq 'Base' -and
+        $output -notmatch 'timescaledb\|2\.32\.1') {
+        throw "Readiness output for $Database did not include the expected TimescaleDB version."
+    }
+    if ($SchemaStage -eq 'Base' -and
+        $output -notmatch '(^|\r?\n)0(\r?\n|$)') {
+        throw "Readiness output for $Database did not include the expected Base hypertable baseline."
     }
 
     Write-Pass "$Database PostgreSQL 17.12, TimescaleDB 2.32.1 and preload checks."
@@ -642,7 +671,12 @@ if os.environ.get("CALMOPS_RUN_TESTS") == "1":
     $env:CALMOPS_TEST_ENV_FILE = $TestEnvironmentFile
     $env:CALMOPS_GLIBC_PASSWORD_FILE = $script:CandidatePasswordFile
     $env:CALMOPS_BACKEND_DIR = Join-Path $RepoRoot 'backend'
-    $env:CALMOPS_RUN_TESTS = '1'
+    $env:CALMOPS_RUN_TESTS = if ($SchemaConfiguration.RunApplicationRegression) {
+        '1'
+    }
+    else {
+        '0'
+    }
     if ($PostCutover) {
         $env:CALMOPS_POST_CUTOVER = '1'
     }
@@ -650,6 +684,9 @@ if os.environ.get("CALMOPS_RUN_TESTS") == "1":
     & $Python $script:PythonHelper
     if ($LASTEXITCODE -ne 0) {
         throw 'pg8000 connectivity or pytest validation failed.'
+    }
+    if (-not $SchemaConfiguration.RunApplicationRegression) {
+        Write-Host 'DEFERRED: Application regression requires the Telemetry schema stage; no tests were reported as passed.'
     }
 }
 

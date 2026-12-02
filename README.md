@@ -52,18 +52,20 @@ It does not use the older VS Code editor-managed `.vscode/mcp.json` format.
    `Set-Location backend`
    `..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000`
    After an approved cutover, run
-   `.\infrastructure\timescaledb\verify-readiness.ps1 -PostCutover` to verify
-   operational readiness without connecting to the legacy database. This
-   readiness contract now has explicit schema stages. Use
-   `-SchemaStage Base` for revision `59ebb7a59cce` and
-   `-SchemaStage Telemetry -PostCutover` after a separately approved
-   telemetry migration to revision `3c8d9f4e6a10`. The stage is never inferred
+   `.\infrastructure\timescaledb\verify-readiness.ps1 -SchemaStage Telemetry -PostCutover`
+    to verify normal operational readiness without connecting to the legacy
+    database. `Telemetry` is the normal stage because both permanent databases
+    are frozen at revision `3c8d9f4e6a10`. Use `-SchemaStage Base` only for
+    historical/pre-migration `59ebb7a59cce` validation. The stage is never inferred
    from the observed revision. The operational wrapper invokes the selected
    stage against both permanent databases, so `calmops` and `calmops_test` must
    both be at the expected revision for that stage before the wrapper is considered
    operationally ready. Historical
    cutover data parity is a separate rollback gate and is not required to remain
    unchanged during ordinary post-cutover operation.
+   Both permanent databases are now frozen at Alembic revision
+   `3c8d9f4e6a10`: development preserves `1/1/1` services/incidents/evidence,
+   and permanent test remains empty.
 6. Before querying PostgreSQL, create a saved read-only connection profile using the
    Microsoft server's connection tools or CLI. Use a dedicated PostgreSQL role
    with read-only database privileges as `calmops_mcp_ro` (not the development

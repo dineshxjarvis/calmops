@@ -1,6 +1,6 @@
 # CalmOps Phase 3.5 Progress
 
-Last updated: 2026-11-30
+Last updated: 2026-12-02
 
 ## Status summary
 
@@ -26,7 +26,7 @@ Last updated: 2026-11-30
 | P3.5.1-05 | Telemetry contracts and validation implementation | COMPLETED |
 | P3.5.1-06 | Tenant-scoped telemetry persistence foundation | COMPLETED |
 | P3.5.1-07 | Deterministic detection algorithm foundation | COMPLETED |
-| P3.5.1-08 | Final foundation verification and architecture freeze | BLOCKED |
+| P3.5.1-08 | Final foundation verification and architecture freeze | COMPLETED |
 
 ## Approved architecture decisions
 
@@ -1273,3 +1273,29 @@ Last updated: 2026-11-30
   the effective runtime/MCP privilege matrix, both permanent revision values,
   and operational `Base`/`Telemetry` PowerShell readiness dispatch before any
   separately approved permanent migration.
+
+## P3.5.1-08-R4-R2 - Controlled Permanent Telemetry Migration
+
+- **Status:** COMPLETED. P3.5.1-08 and the P3.5.1 foundation are 100% complete.
+- **Corrections:** Fixed the Telemetry role-membership verification to inspect
+  membership recipients, effective/indirect paths and SET ROLE paths. Added
+  isolated temporary-role negative testing and fixed the wrapper's command
+  transport and stage-specific output validation.
+- **Migration:** Protected backups and complete row-content snapshots passed
+  checksum and isolated `pg_restore` validation. `calmops_test` was migrated
+  first with `calmops_test_rw`; `calmops` was migrated second with
+  `calmops_migrator` after a temporary, reversed Timescale hypertable-function
+  grant. The reversible writer fence was restored after verification.
+- **Preservation:** `calmops` remains at `3c8d9f4e6a10` with `1/1/1`
+  services/incidents/evidence; `calmops_test` remains at `3c8d9f4e6a10` with
+  `0/0/0`. The default tenant exists and `telemetry_events` is a one-day
+  TimescaleDB hypertable.
+- **Verification:** Telemetry readiness passed; 270 backend tests passed with
+  18 dedicated telemetry skips; the migration integration suite previously
+  passed 18 tests. Root `.venv` compileall and pip check passed. Read-only API
+  smoke tests passed for root, health, database health, services, incidents and
+  evidence. No run-owned disposable database remains.
+- **Infrastructure:** Legacy `calmops-postgres` remains stopped. Development
+  and test Redis remain healthy. Permanent role LOGIN attributes are restored
+  only after the migration window and verification gates; no permanent role
+  memberships or credentials were changed.

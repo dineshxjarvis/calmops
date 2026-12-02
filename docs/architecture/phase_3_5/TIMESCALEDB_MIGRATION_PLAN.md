@@ -2,32 +2,33 @@
 
 **Task:** P3.5.1-02A
 **Prepared:** 2026-11-27
-**Updated:** P3.5.1-02D-03 controlled cutover completed, 2026-11-27
-**Status:** CUTOVER COMPLETED — TIMESCALEDB ACTIVE. The synchronized candidate
-is the application target at `127.0.0.1:5434`; the original PostgreSQL
-container is stopped and preserved. All post-cutover acceptance checks passed.
+**Updated:** P3.5.1-08-R4-R2 permanent telemetry migration completed, 2026-12-02
+**Status:** FOUNDATION FREEZE COMPLETE. The TimescaleDB candidate is the
+application target at `127.0.0.1:5434`; the original PostgreSQL container is
+stopped and preserved. Both permanent databases are at telemetry revision
+`3c8d9f4e6a10`; Telemetry is the normal readiness stage.
 **Scope:** This plan retains the historical preparation and synchronization
-evidence below and records the approved application cutover. No migration was
-applied, Redis was not modified, and source/candidate containers and volumes
-were preserved.
+evidence below and records the later permanent telemetry migration. Redis was
+not modified, and source/candidate containers and volumes were preserved.
 
-## Current status: P3.5.1-02D-03 cutover complete
+## Current status: P3.5.1-08-R4-R2 migration complete
 
 - Candidate `calmops-timescale-glibc-candidate`: PostgreSQL 17.12,
   TimescaleDB 2.32.1, system identifier `7712579221430718502`, endpoint
-  `127.0.0.1:5434`. Runtime identity is `calmops` /
-  `calmops_app_rw`; migration identity is `calmops` /
-  `calmops_migrator`; both remain at Alembic revision `59ebb7a59cce`.
+  `127.0.0.1:5434`. Runtime identity is `calmops` / `calmops_app_rw`;
+  migration identity is `calmops` / `calmops_migrator`. Both permanent
+  databases are at Alembic revision `3c8d9f4e6a10`.
 - Source `calmops-postgres`, system identifier `7712178372676849702`, is
   stopped and preserved with its original volume. Redis remains healthy and
-  unchanged. Candidate development data still matches the protected baseline.
+  unchanged. Development retains `1/1/1` services/incidents/evidence, while
+  permanent test remains `0/0/0`.
 - API GET smoke checks, role/HBA/readiness checks, TimescaleDB smoke,
-  all 64 tests against candidate `calmops_test`, root `.venv` `compileall`,
-  and `pip check` passed. No Alembic migration or development API write ran.
+  Telemetry operational readiness, backend regression and migration integration
+  checks passed. Root `.venv` `compileall` and `pip check` passed.
 - The protected rollback preflight passed without switching databases.
   Rollback remains separately approval-gated; source and candidate data remain
   available for reconciliation if ever required.
-- **Verdict:** CUTOVER COMPLETED — TIMESCALEDB ACTIVE.
+- **Verdict:** P3.5.1-08-R4-R2 COMPLETED; P3.5.1 foundation 100% complete.
 
 ## Historical status: P3.5.1-02D-02 closeout
 

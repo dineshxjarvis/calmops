@@ -12,6 +12,9 @@ DO $$
 DECLARE
     observed TEXT[];
     required_table TEXT;
+    restricted_role TEXT;
+    expected_telemetry_owner TEXT;
+    test_database BOOLEAN;
     hypertable_count INTEGER;
     dimension_count INTEGER;
     retention_count INTEGER;
@@ -39,6 +42,45 @@ BEGIN
         WHERE extname = 'timescaledb' AND extversion = '2.32.1'
     ) THEN
         RAISE EXCEPTION 'TimescaleDB 2.32.1 is required';
+    END IF;
+
+    test_database := current_database() = 'calmops_test';
+    IF NOT test_database THEN
+        SELECT pg_get_userbyid(datdba) = 'calmops_test_rw'
+        INTO test_database
+        FROM pg_database
+        WHERE datname = current_database();
+    END IF;
+    expected_telemetry_owner := CASE
+        WHEN test_database THEN 'calmops_test_rw'
+        ELSE 'calmops_migrator'
+    END;
+
+    -- Check both membership directions and transitive paths, including SET ROLE paths.
+    IF EXISTS (
+        WITH RECURSIVE role_memberships(member_oid, granted_role_oid) AS (
+            SELECT membership.member, membership.roleid
+            FROM pg_auth_members AS membership
+            UNION
+            SELECT path.member_oid, membership.roleid
+            FROM role_memberships AS path
+            JOIN pg_auth_members AS membership
+              ON membership.member = path.granted_role_oid
+        )
+        SELECT 1
+        FROM pg_roles AS restricted
+        JOIN role_memberships AS path
+          ON path.granted_role_oid = restricted.oid
+          OR path.member_oid = restricted.oid
+        WHERE restricted.rolname IN (
+            'calmops_app_rw',
+            'calmops_migrator',
+            'calmops_mcp_ro',
+            'calmops_test_rw'
+        )
+          AND path.member_oid <> path.granted_role_oid
+    ) THEN
+        RAISE EXCEPTION 'Restricted roles have direct or indirect membership paths';
     END IF;
 
     IF (SELECT COUNT(*) FROM public.alembic_version) <> 1
@@ -296,8 +338,8 @@ BEGIN
             WHERE n.nspname = 'public'
               AND r.relname = required_table
               AND r.relkind IN ('r', 'p')
-        ) IS DISTINCT FROM 'calmops_migrator' THEN
-            RAISE EXCEPTION 'Telemetry relation % is not migrator-owned', required_table;
+        ) IS DISTINCT FROM expected_telemetry_owner THEN
+            RAISE EXCEPTION 'Telemetry relation % has an unexpected owner', required_table;
         END IF;
     END LOOP;
 
@@ -368,12 +410,119 @@ BEGIN
         RAISE EXCEPTION 'Required telemetry index definitions are missing';
     END IF;
 
-    IF NOT has_schema_privilege('calmops_app_rw', 'public', 'USAGE')
-       OR has_schema_privilege('calmops_app_rw', 'public', 'CREATE')
-       OR NOT has_schema_privilege('calmops_migrator', 'public', 'USAGE')
-       OR NOT has_schema_privilege('calmops_migrator', 'public', 'CREATE')
-       OR has_schema_privilege('calmops_mcp_ro', 'public', 'CREATE') THEN
-        RAISE EXCEPTION 'Runtime or migration schema privileges are unsafe';
+    IF test_database THEN
+        IF NOT has_database_privilege(
+            'calmops_test_rw', current_database(), 'CONNECT'
+        ) OR has_database_privilege(
+            'calmops_test_rw', 'calmops', 'CONNECT'
+        ) OR has_database_privilege(
+            'calmops_app_rw', current_database(), 'CONNECT'
+        ) OR has_database_privilege(
+            'calmops_migrator', current_database(), 'CONNECT'
+        ) OR has_database_privilege(
+            'calmops_mcp_ro', current_database(), 'CONNECT'
+        ) THEN
+            RAISE EXCEPTION 'Test database CONNECT isolation is incorrect';
+        END IF;
+
+        IF NOT has_schema_privilege(
+            'calmops_test_rw', 'public', 'USAGE'
+        ) OR NOT has_schema_privilege(
+            'calmops_test_rw', 'public', 'CREATE'
+        ) OR has_schema_privilege(
+            'calmops_app_rw', 'public', 'USAGE'
+        ) OR has_schema_privilege(
+            'calmops_app_rw', 'public', 'CREATE'
+        ) OR has_schema_privilege(
+            'calmops_migrator', 'public', 'USAGE'
+        ) OR has_schema_privilege(
+            'calmops_migrator', 'public', 'CREATE'
+        ) OR has_schema_privilege(
+            'calmops_mcp_ro', 'public', 'USAGE'
+        ) OR has_schema_privilege(
+            'calmops_mcp_ro', 'public', 'CREATE'
+        ) THEN
+            RAISE EXCEPTION 'Test database schema isolation is incorrect';
+        END IF;
+
+        FOREACH restricted_role IN ARRAY ARRAY[
+            'calmops_app_rw',
+            'calmops_migrator',
+            'calmops_mcp_ro'
+        ] LOOP
+            FOREACH required_table IN ARRAY ARRAY[
+                'services',
+                'incidents',
+                'evidence',
+                'alembic_version',
+                'tenants',
+                'service_api_keys',
+                'telemetry_event_keys',
+                'telemetry_events',
+                'outbox_events',
+                'outbox_attempts',
+                'processing_receipts',
+                'stream_quarantine'
+            ] LOOP
+                IF has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'SELECT'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'INSERT'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'UPDATE'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'DELETE'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'TRUNCATE'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'REFERENCES'
+                ) OR has_table_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'TRIGGER'
+                ) OR has_any_column_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'SELECT'
+                ) OR has_any_column_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'INSERT'
+                ) OR has_any_column_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'UPDATE'
+                ) OR has_any_column_privilege(
+                    restricted_role,
+                    format('public.%I', required_table),
+                    'REFERENCES'
+                ) THEN
+                    RAISE EXCEPTION
+                        'Test database table access is granted to %',
+                        restricted_role;
+                END IF;
+            END LOOP;
+        END LOOP;
+    ELSE
+        IF NOT has_schema_privilege('calmops_app_rw', 'public', 'USAGE')
+           OR has_schema_privilege('calmops_app_rw', 'public', 'CREATE')
+           OR NOT has_schema_privilege('calmops_migrator', 'public', 'USAGE')
+           OR NOT has_schema_privilege('calmops_migrator', 'public', 'CREATE')
+           OR has_schema_privilege('calmops_mcp_ro', 'public', 'CREATE') THEN
+            RAISE EXCEPTION 'Runtime or migration schema privileges are unsafe';
+        END IF;
     END IF;
 
     IF has_table_privilege(
@@ -395,14 +544,16 @@ BEGIN
         RAISE EXCEPTION 'MCP role can read credential verifiers or telemetry payloads';
     END IF;
 
-    IF NOT has_table_privilege(
-        'calmops_app_rw', 'public.telemetry_events', 'SELECT'
-    ) OR NOT has_table_privilege(
-        'calmops_app_rw', 'public.telemetry_events', 'INSERT'
-    ) OR NOT has_table_privilege(
-        'calmops_app_rw', 'public.outbox_events', 'UPDATE'
-    ) OR NOT has_table_privilege(
-        'calmops_app_rw', 'public.processing_receipts', 'INSERT'
+    IF NOT test_database AND (
+        NOT has_table_privilege(
+            'calmops_app_rw', 'public.telemetry_events', 'SELECT'
+        ) OR NOT has_table_privilege(
+            'calmops_app_rw', 'public.telemetry_events', 'INSERT'
+        ) OR NOT has_table_privilege(
+            'calmops_app_rw', 'public.outbox_events', 'UPDATE'
+        ) OR NOT has_table_privilege(
+            'calmops_app_rw', 'public.processing_receipts', 'INSERT'
+        )
     ) THEN
         RAISE EXCEPTION 'Runtime telemetry privileges do not match the approved matrix';
     END IF;

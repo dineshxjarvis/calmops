@@ -200,6 +200,171 @@ def _assert_roles(engine: Engine) -> None:
 		)
 
 
+def _assert_restricted_role_membership_detection(engine: Engine) -> None:
+	role_suffix = uuid.uuid4().hex[:12]
+	role_names = {
+		role: f"calmops_readiness_{role}_{role_suffix}"
+		for role in ("restricted", "intermediate", "member", "delegate")
+	}
+	role_pattern = re.compile(
+		r"calmops_readiness_(?:restricted|intermediate|member|delegate)_[0-9a-f]{12}\Z",
+		re.ASCII,
+	)
+	if any(role_pattern.fullmatch(name) is None for name in role_names.values()):
+		raise RuntimeError("Refusing invalid temporary readiness role identifiers.")
+
+	quoted_names = {
+		role: engine.dialect.identifier_preparer.quote(name)
+		for role, name in role_names.items()
+	}
+	with engine.connect() as connection:
+		for role_name in role_names.values():
+			if connection.execute(
+				text("SELECT 1 FROM pg_roles WHERE rolname = :role_name"),
+				{"role_name": role_name},
+			).scalar_one_or_none() is not None:
+				raise RuntimeError(
+					"Temporary readiness role name already exists; refusing reuse."
+				)
+
+	readiness_path = (
+		Path(__file__).resolve().parents[2]
+		/ "infrastructure"
+		/ "timescaledb"
+		/ "verify-readiness-telemetry.sql"
+	)
+	readiness_sql = readiness_path.read_text(encoding="utf-8")
+	required_membership_checks = (
+		"WITH RECURSIVE role_memberships(member_oid, granted_role_oid) AS",
+		"ON membership.member = path.granted_role_oid",
+		"OR path.member_oid = restricted.oid",
+	)
+	if any(check not in readiness_sql for check in required_membership_checks):
+		raise RuntimeError(
+			"Telemetry readiness SQL does not contain the tested membership checks."
+		)
+
+	role_membership_query = text(
+		"""
+		WITH RECURSIVE role_memberships(member_oid, granted_role_oid) AS (
+			SELECT membership.member, membership.roleid
+			FROM pg_auth_members AS membership
+			UNION
+			SELECT path.member_oid, membership.roleid
+			FROM role_memberships AS path
+			JOIN pg_auth_members AS membership
+			  ON membership.member = path.granted_role_oid
+		)
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_roles AS restricted
+			JOIN role_memberships AS path
+			  ON path.granted_role_oid = restricted.oid
+			  OR path.member_oid = restricted.oid
+			WHERE restricted.rolname = :restricted_role
+			  AND path.member_oid <> path.granted_role_oid
+		)
+		"""
+	)
+	created = False
+	try:
+		with engine.begin() as connection:
+			for quoted_name in quoted_names.values():
+				connection.exec_driver_sql(
+					f"CREATE ROLE {quoted_name} NOLOGIN NOINHERIT"
+				)
+		created = True
+
+		with engine.begin() as connection:
+			if connection.execute(
+				role_membership_query,
+				{"restricted_role": role_names["restricted"]},
+			).scalar_one():
+				raise RuntimeError(
+					"Membership readiness check rejected an isolated role without memberships."
+				)
+
+			connection.exec_driver_sql(
+				f"GRANT {quoted_names['restricted']} TO "
+				f"{quoted_names['intermediate']} WITH INHERIT FALSE, SET TRUE"
+			)
+			connection.exec_driver_sql(
+				f"GRANT {quoted_names['intermediate']} TO "
+				f"{quoted_names['member']} WITH INHERIT FALSE, SET TRUE"
+			)
+			connection.exec_driver_sql(
+				f"GRANT {quoted_names['delegate']} TO "
+				f"{quoted_names['restricted']} WITH INHERIT FALSE, SET TRUE"
+			)
+
+			membership_modes = connection.execute(
+				text(
+					"SELECT "
+					"pg_has_role(:member, :restricted, 'MEMBER'), "
+					"pg_has_role(:member, :restricted, 'USAGE'), "
+					"pg_has_role(:member, :restricted, 'SET'), "
+					"pg_has_role(:restricted, :delegate, 'MEMBER')"
+				),
+				{
+					"member": role_names["member"],
+					"restricted": role_names["restricted"],
+					"delegate": role_names["delegate"],
+				},
+			).one()
+			if membership_modes != (True, False, True, True):
+				raise RuntimeError(
+					"Temporary membership paths did not match the expected "
+					"inheritance and SET ROLE behavior."
+				)
+
+			if not connection.execute(
+				role_membership_query,
+				{"restricted_role": role_names["restricted"]},
+			).scalar_one():
+				raise RuntimeError(
+					"Membership readiness check missed an indirect or outgoing "
+					"SET ROLE path."
+				)
+	finally:
+		if created:
+			with engine.begin() as connection:
+				connection.exec_driver_sql(
+					f"REVOKE {quoted_names['restricted']} FROM "
+					f"{quoted_names['intermediate']}"
+				)
+				connection.exec_driver_sql(
+					f"REVOKE {quoted_names['intermediate']} FROM "
+					f"{quoted_names['member']}"
+				)
+				connection.exec_driver_sql(
+					f"REVOKE {quoted_names['delegate']} FROM "
+					f"{quoted_names['restricted']}"
+				)
+				for quoted_name in reversed(tuple(quoted_names.values())):
+					connection.exec_driver_sql(
+						f"DROP ROLE IF EXISTS {quoted_name}"
+					)
+
+			with engine.connect() as connection:
+				remaining = [
+					role_name
+					for role_name in role_names.values()
+					if connection.execute(
+						text("SELECT 1 FROM pg_roles WHERE rolname = :role_name"),
+						{"role_name": role_name},
+					).scalar_one_or_none()
+					is not None
+				]
+			if remaining:
+				raise RuntimeError(
+					"Temporary readiness role cleanup failed."
+				)
+	print(
+		"PASS: isolated temporary roles verified direct, indirect, "
+		"outgoing and SET ROLE membership detection; roles removed."
+	)
+
+
 def _preservation_snapshot(admin_url: URL) -> dict[str, object]:
 	snapshot: dict[str, object] = {}
 	for database_name in ("calmops", "calmops_test"):
@@ -553,6 +718,7 @@ def _drop_disposable_database(
 	autocommit_engine: Engine,
 	database_name: str,
 	created_by_this_run: bool,
+	expected_owner: str = "calmops_migrator",
 ) -> None:
 	if not created_by_this_run:
 		return
@@ -566,7 +732,7 @@ def _drop_disposable_database(
 			),
 			{"database_name": database_name},
 		).scalar_one_or_none()
-	if owner != "calmops_migrator":
+	if owner != expected_owner:
 		raise RuntimeError(
 			"Refusing disposable cleanup because the database owner changed."
 		)
@@ -579,6 +745,158 @@ def _drop_disposable_database(
 		).scalar_one_or_none()
 	if remaining is not None:
 		raise RuntimeError("Run-owned disposable database remains after cleanup.")
+
+
+def _run_test_owned_readiness_probe(
+	admin_url: URL,
+	autocommit_engine: Engine,
+	test_password: str,
+) -> None:
+	database_name = f"calmops_test_run_{uuid.uuid4().hex[:12]}"
+	admin_engine = create_engine(admin_url, pool_pre_ping=True)
+	profile_admin_engine: Engine | None = None
+	test_engine: Engine | None = None
+	created = False
+	try:
+		_assert_candidate(admin_engine)
+		quoted_name = _quote_database(admin_engine, database_name)
+		with admin_engine.connect() as connection:
+			exists = connection.execute(
+				text("SELECT 1 FROM pg_database WHERE datname = :name"),
+				{"name": database_name},
+			).scalar_one_or_none()
+		if exists is not None:
+			raise RuntimeError("Test-owned disposable database name already exists.")
+
+		with autocommit_engine.connect() as connection:
+			connection.exec_driver_sql(
+				f"CREATE DATABASE {quoted_name} "
+				"OWNER calmops_test_rw TEMPLATE template0"
+			)
+		created = True
+		_assert_candidate(admin_engine)
+
+		with admin_engine.begin() as connection:
+			connection.execute(
+				text(
+					f"REVOKE ALL ON DATABASE {quoted_name} "
+					"FROM PUBLIC, calmops_app_rw, calmops_migrator, "
+					"calmops_mcp_ro"
+				)
+			)
+			connection.execute(
+				text(
+					f"GRANT CONNECT ON DATABASE {quoted_name} "
+					"TO calmops_test_rw"
+				)
+			)
+
+		_install_extension(admin_url, database_name)
+		profile_admin_url = admin_url.set(database=database_name)
+		profile_admin_engine = create_engine(
+			profile_admin_url,
+			pool_pre_ping=True,
+		)
+		_assert_connection_identity(
+			profile_admin_engine,
+			database_name,
+			"calmops_glibc_admin",
+		)
+		with profile_admin_engine.begin() as connection:
+			connection.execute(
+				text(
+					"REVOKE ALL ON SCHEMA public FROM PUBLIC, "
+					"calmops_app_rw, calmops_migrator, calmops_mcp_ro"
+				)
+			)
+			connection.execute(
+				text("ALTER SCHEMA public OWNER TO calmops_test_rw")
+			)
+			connection.execute(
+				text(
+					"GRANT USAGE, CREATE ON SCHEMA public "
+					"TO calmops_test_rw"
+				)
+			)
+
+		test_url = _url(
+			"calmops_test_rw",
+			test_password,
+			database_name,
+		)
+		test_engine = create_engine(test_url, pool_pre_ping=True)
+		_assert_connection_identity(
+			test_engine,
+			database_name,
+			"calmops_test_rw",
+		)
+		with test_engine.connect() as connection:
+			test_identity = connection.execute(
+				text(
+					"SELECT pg_get_userbyid(db.datdba), "
+					"pg_get_userbyid(nsp.nspowner), "
+					"has_database_privilege(current_user, current_database(), 'CONNECT'), "
+					"has_schema_privilege(current_user, 'public', 'CREATE') "
+					"FROM pg_database AS db "
+					"CROSS JOIN pg_namespace AS nsp "
+					"WHERE db.datname = current_database() "
+					"AND nsp.nspname = 'public'"
+				)
+			).one()
+		if test_identity != (
+			"calmops_test_rw",
+			"calmops_test_rw",
+			True,
+			True,
+		):
+			raise RuntimeError(
+				"Test-owned disposable database privileges are incorrect."
+			)
+
+		migration_env = os.environ.copy()
+		migration_env["MIGRATION_DATABASE_URL"] = test_url.render_as_string(
+			hide_password=False
+		)
+		_assert_candidate(admin_engine)
+		_assert_connection_identity(
+			test_engine,
+			database_name,
+			"calmops_test_rw",
+		)
+		_run_alembic("upgrade", BASE_REVISION, migration_env, test_url)
+		_assert_revision(test_engine, BASE_REVISION)
+		_run_readiness_contract(profile_admin_engine, "Base")
+
+		_assert_candidate(admin_engine)
+		_assert_connection_identity(
+			test_engine,
+			database_name,
+			"calmops_test_rw",
+		)
+		_run_alembic("upgrade", TELEMETRY_REVISION, migration_env, test_url)
+		_assert_revision(test_engine, TELEMETRY_REVISION)
+		_run_readiness_contract(profile_admin_engine, "Telemetry")
+		print(
+			"PASS: Telemetry readiness preserved test_rw ownership and "
+			"application, migrator, and MCP role isolation."
+		)
+	finally:
+		try:
+			_drop_disposable_database(
+				admin_engine,
+				autocommit_engine,
+				database_name,
+				created,
+				expected_owner="calmops_test_rw",
+			)
+			if created:
+				print("PASS: test-owned disposable readiness database removed.")
+		finally:
+			if test_engine is not None:
+				test_engine.dispose()
+			if profile_admin_engine is not None:
+				profile_admin_engine.dispose()
+			admin_engine.dispose()
 
 
 def _redact_output(output: str, urls: tuple[URL, ...]) -> str:
@@ -649,6 +967,7 @@ def run() -> int:
 	try:
 		_assert_candidate(admin_engine)
 		_assert_roles(admin_engine)
+		_assert_restricted_role_membership_detection(admin_engine)
 		preservation = _preservation_snapshot(admin_url)
 		print(f"Preservation baseline: {preservation}")
 		print(
@@ -808,6 +1127,12 @@ def run() -> int:
 			migration_test_env,
 			redact_urls,
 		)
+		if full_suite_exit == 0 and migration_suite_exit == 0:
+			_run_test_owned_readiness_probe(
+				admin_url,
+				autocommit_engine,
+				test_password,
+			)
 		exit_code = 0 if full_suite_exit == 0 and migration_suite_exit == 0 else 1
 	except (OSError, SQLAlchemyError, RuntimeError) as error:
 		print(f"Migration test runner failed: {error}", file=sys.stderr)
