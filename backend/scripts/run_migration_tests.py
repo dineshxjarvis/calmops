@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from typing import Literal
 from urllib.parse import quote
@@ -16,6 +20,10 @@ from dotenv import dotenv_values
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.models.tenant import DEFAULT_TENANT_ID
+from app.services.telemetry_auth import provision_service_key, verifier
 
 
 EXPECTED_SYSTEM_IDENTIFIER = "7712579221430718502"
@@ -24,8 +32,67 @@ EXPECTED_DATABASE_PATTERN = re.compile(
 	re.ASCII,
 )
 BASE_REVISION = "59ebb7a59cce"
-TELEMETRY_REVISION = "3c8d9f4e6a10"
+TELEMETRY_REVISION = "9f3c6b7a1d20"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
+PROVISIONER_CLI_FAILURE_CATEGORIES = frozenset(
+	{
+		"ACL_ACCESS_DENIED",
+		"ACL_UNSAFE",
+		"ACL_VERIFICATION_FAILED",
+		"DATABASE_CONNECTION_FAILED",
+		"DATABASE_PERMISSION_DENIED",
+		"INVALID_CONFIGURATION",
+		"INVALID_CREDENTIAL",
+		"INVALID_SERVICE",
+		"TOKEN_FILE_CREATION_FAILED",
+		"UNEXPECTED_ERROR",
+	}
+)
+
+
+def _provisioner_cli_failure_category(output: str) -> str:
+	for line in output.splitlines():
+		match = re.fullmatch(
+			r"([A-Z_]+): Credential operation failed\.",
+			line.strip(),
+			re.ASCII,
+		)
+		if match is not None and match.group(1) in PROVISIONER_CLI_FAILURE_CATEGORIES:
+			return match.group(1)
+	return "UNEXPECTED_ERROR"
+
+
+def _provisioner_cli_command(*arguments: str) -> list[str]:
+	return [
+		sys.executable,
+		"-m",
+		"scripts.provision_service_key",
+		*arguments,
+	]
+
+
+def _assert_provisioner_cli_result(
+	result: subprocess.CompletedProcess[str],
+	operation: str,
+) -> None:
+	raw_output = result.stdout + "\n" + result.stderr
+	token_exposed = re.search(
+		r"co1\.[0-9a-f]{32}\.[0-9a-f]{64}",
+		raw_output,
+		re.ASCII,
+	) is not None
+	if token_exposed:
+		raise RuntimeError(
+			"Disposable credential CLI exposed a bearer token. "
+			"Output withheld for security."
+		)
+	if result.returncode != 0:
+		category = _provisioner_cli_failure_category(raw_output)
+		raise RuntimeError(
+			f"Disposable credential {operation} CLI failed "
+			f"with exit code {result.returncode} "
+			f"(sanitized category {category})."
+		)
 
 
 def _read_secret(path: Path) -> str:
@@ -35,6 +102,18 @@ def _read_secret(path: Path) -> str:
 	if not value:
 		raise RuntimeError("A required protected database credential is empty.")
 	return value
+
+
+def _role_directory() -> Path:
+	local_app_data = os.environ.get("LOCALAPPDATA")
+	if not local_app_data:
+		raise RuntimeError("LOCALAPPDATA is required for protected credentials.")
+	return Path(
+		os.environ.get(
+			"CALMOPS_CANDIDATE_CREDENTIAL_DIRECTORY",
+			str(Path(local_app_data) / "CalmOps" / "candidate-role-secrets"),
+		)
+	)
 
 
 def _credential_paths() -> tuple[Path, Path, Path, Path]:
@@ -48,12 +127,7 @@ def _credential_paths() -> tuple[Path, Path, Path, Path]:
 			str(root / "candidate-secrets" / "timescale-glibc-password.txt"),
 		)
 	)
-	role_directory = Path(
-		os.environ.get(
-			"CALMOPS_CANDIDATE_CREDENTIAL_DIRECTORY",
-			str(root / "candidate-role-secrets"),
-		)
-	)
+	role_directory = _role_directory()
 	return (
 		admin_path,
 		role_directory / "calmops_app_rw.txt",
@@ -163,6 +237,17 @@ def _run_readiness_contract(engine: Engine, stage: Literal["Base", "Telemetry"])
 		sql = "\n".join(
 			line for line in sql.splitlines()
 			if not line.startswith("\\")
+		)
+	else:
+		applied_revision = "'3c8d9f4e6a10'"
+		if sql.count(applied_revision) != 2:
+			raise RuntimeError(
+				"Telemetry readiness SQL no longer matches the expected "
+				"permanent revision contract."
+			)
+		sql = sql.replace(
+			applied_revision,
+			f"'{TELEMETRY_REVISION}'",
 		)
 	try:
 		with engine.connect() as connection:
@@ -363,6 +448,573 @@ def _assert_restricted_role_membership_detection(engine: Engine) -> None:
 		"PASS: isolated temporary roles verified direct, indirect, "
 		"outgoing and SET ROLE membership detection; roles removed."
 	)
+
+
+def _create_disposable_provisioner(
+	admin_url: URL,
+	database_name: str,
+	role_name: str,
+	password: str,
+) -> None:
+	engine = create_engine(
+		admin_url.set(database=database_name),
+		pool_pre_ping=True,
+	)
+	quoted_role = engine.dialect.identifier_preparer.quote(role_name)
+	quoted_password = "'" + password.replace("'", "''") + "'"
+	try:
+		_assert_connection_identity(
+			engine,
+			database_name,
+			"calmops_glibc_admin",
+		)
+		with engine.begin() as connection:
+			connection.exec_driver_sql(
+				f"CREATE ROLE {quoted_role} LOGIN PASSWORD {quoted_password} "
+				"NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+				"NOBYPASSRLS NOINHERIT"
+			)
+			connection.exec_driver_sql(
+				f"GRANT CONNECT ON DATABASE "
+				f"{_quote_database(engine, database_name)} TO {quoted_role}"
+			)
+			connection.exec_driver_sql(
+				f"GRANT USAGE ON SCHEMA public TO {quoted_role}"
+			)
+			connection.exec_driver_sql(
+				"GRANT EXECUTE ON FUNCTION "
+				"public.calmops_provision_service_key("
+				"uuid, text, uuid, text, timestamp with time zone) "
+				f"TO {quoted_role}"
+			)
+			connection.exec_driver_sql(
+				"GRANT EXECUTE ON FUNCTION "
+				"public.calmops_revoke_service_key(uuid, text) "
+				f"TO {quoted_role}"
+			)
+	finally:
+		engine.dispose()
+
+
+def _assert_disposable_provisioner_acl(
+	admin_url: URL,
+	database_name: str,
+	role_name: str,
+	role_url: URL,
+	service_id: uuid.UUID,
+) -> None:
+	admin_engine = create_engine(
+		admin_url.set(database=database_name),
+		pool_pre_ping=True,
+	)
+	try:
+		_assert_connection_identity(
+			admin_engine,
+			database_name,
+			"calmops_glibc_admin",
+		)
+		with admin_engine.connect() as connection:
+			role_attributes = connection.execute(
+				text(
+					"SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, "
+					"rolreplication, rolbypassrls, rolinherit "
+					"FROM pg_catalog.pg_roles WHERE rolname = :role_name"
+				),
+				{"role_name": role_name},
+			).one()
+			if role_attributes != (
+				True,
+				False,
+				False,
+				False,
+				False,
+				False,
+				False,
+			):
+				raise RuntimeError(
+					"Run-owned key provisioner attributes are too privileged."
+				)
+			membership_count = connection.execute(
+				text(
+					"SELECT count(*) FROM pg_catalog.pg_auth_members "
+					"WHERE roleid = (SELECT oid FROM pg_catalog.pg_roles "
+					"WHERE rolname = :role_name) "
+					"OR member = (SELECT oid FROM pg_catalog.pg_roles "
+					"WHERE rolname = :role_name) "
+					"OR grantor = (SELECT oid FROM pg_catalog.pg_roles "
+					"WHERE rolname = :role_name)"
+				),
+				{"role_name": role_name},
+			).scalar_one()
+			if membership_count != 0:
+				raise RuntimeError(
+					"Run-owned key provisioner has a role membership path."
+				)
+			privileges = connection.execute(
+				text(
+					"SELECT "
+					"has_database_privilege(:role_name, current_database(), 'CONNECT'), "
+					"has_database_privilege(:role_name, current_database(), 'CREATE'), "
+					"has_database_privilege(:role_name, 'calmops', 'CONNECT'), "
+					"has_database_privilege(:role_name, 'calmops_test', 'CONNECT'), "
+					"has_database_privilege(:role_name, 'postgres', 'CONNECT'), "
+					"has_schema_privilege(:role_name, 'public', 'USAGE'), "
+					"has_schema_privilege(:role_name, 'public', 'CREATE'), "
+					"has_table_privilege(:role_name, 'public.services', 'SELECT'), "
+					"has_table_privilege(:role_name, 'public.services', 'UPDATE'), "
+					"has_table_privilege(:role_name, 'public.service_api_keys', 'SELECT'), "
+					"has_table_privilege(:role_name, 'public.service_api_keys', 'INSERT'), "
+					"has_table_privilege(:role_name, 'public.service_api_keys', 'UPDATE'), "
+					"has_table_privilege(:role_name, 'public.service_api_keys', 'DELETE'), "
+					"has_table_privilege(:role_name, 'public.telemetry_events', 'INSERT'), "
+					"has_table_privilege(:role_name, 'public.outbox_events', 'UPDATE'), "
+					"has_function_privilege(:role_name, "
+					"'public.calmops_provision_service_key(uuid,text,uuid,text,timestamptz)', "
+					"'EXECUTE'), "
+					"has_function_privilege(:role_name, "
+					"'public.calmops_revoke_service_key(uuid,text)', 'EXECUTE')"
+				),
+				{"role_name": role_name},
+			).one()
+			if privileges != (
+				True,
+				False,
+				False,
+				False,
+				False,
+				True,
+				False,
+				False,
+				False,
+				False,
+				False,
+				False,
+				False,
+				False,
+				False,
+				True,
+				True,
+			):
+				raise RuntimeError(
+					"Run-owned key provisioner has unexpected database or table privileges."
+				)
+			functions = connection.execute(
+				text(
+					"SELECT proname, pg_catalog.pg_get_userbyid(proowner), "
+					"prosecdef, proconfig, EXISTS ("
+					"SELECT 1 FROM pg_catalog.aclexplode("
+					"COALESCE(proacl, pg_catalog.acldefault('f', proowner))) acl "
+					"WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE') "
+					"FROM pg_catalog.pg_proc "
+					"WHERE pronamespace = 'public'::regnamespace "
+					"AND proname IN ("
+					"'calmops_provision_service_key', "
+					"'calmops_revoke_service_key') "
+					"ORDER BY proname"
+				)
+			).all()
+			if len(functions) != 2 or any(
+				row[1] != "calmops_migrator"
+				or not row[2]
+				or "search_path=pg_catalog, pg_temp" not in (row[3] or ())
+				or row[4]
+				for row in functions
+			):
+				raise RuntimeError(
+					"Provisioning functions are not safely owned or secured."
+				)
+			unauthorized_definer_count = connection.execute(
+				text(
+					"SELECT count(*) FROM pg_catalog.pg_proc AS function "
+					"WHERE function.pronamespace = 'public'::regnamespace "
+					"AND function.prosecdef "
+					"AND function.proname NOT IN ("
+					"'calmops_provision_service_key', "
+					"'calmops_revoke_service_key') "
+					"AND pg_catalog.has_function_privilege("
+					":role_name, function.oid, 'EXECUTE')"
+				),
+				{"role_name": role_name},
+			).scalar_one()
+			if unauthorized_definer_count:
+				raise RuntimeError(
+					"Run-owned key provisioner can execute an unauthorized "
+					"security-definer function."
+				)
+	finally:
+		admin_engine.dispose()
+
+	provisioner_engine = create_engine(role_url, pool_pre_ping=True)
+	try:
+		with provisioner_engine.connect() as connection:
+			if connection.execute(
+				text("SELECT current_database(), current_user")
+			).one() != (database_name, role_name):
+				raise RuntimeError(
+					"Disposable provisioner connection identity is incorrect."
+				)
+		with provisioner_engine.connect() as connection:
+			transaction = connection.begin()
+			try:
+				connection.exec_driver_sql("SET ROLE calmops_migrator")
+			except SQLAlchemyError:
+				pass
+			else:
+				raise RuntimeError(
+					"Key provisioner unexpectedly has a SET ROLE path."
+				)
+			finally:
+				transaction.rollback()
+		denied_operations = (
+			(
+				"SELECT verifier_hash FROM public.service_api_keys "
+				"WHERE public_key_id = :public_id",
+				{"public_id": "f" * 32},
+			),
+			(
+				"UPDATE public.services SET name = name WHERE id = :service_id",
+				{"service_id": service_id},
+			),
+			(
+				"UPDATE public.service_api_keys SET verifier_hash = :hash "
+				"WHERE public_key_id = :public_id",
+				{
+					"hash": "sha256:" + "0" * 64,
+					"public_id": "f" * 32,
+				},
+			),
+			(
+				"DELETE FROM public.service_api_keys "
+				"WHERE public_key_id = :public_id",
+				{"public_id": "f" * 32},
+			),
+			(
+				"INSERT INTO public.service_api_keys "
+				"(id, public_key_id, service_id, tenant_id, verifier_hash) "
+				"VALUES (:id, :public_id, :service_id, :tenant_id, :hash)",
+				{
+					"id": uuid.uuid4(),
+					"public_id": uuid.uuid4().hex,
+					"service_id": service_id,
+					"tenant_id": DEFAULT_TENANT_ID,
+					"hash": "sha256:" + "0" * 64,
+				},
+			),
+		)
+		for statement, parameters in denied_operations:
+			with provisioner_engine.connect() as connection:
+				transaction = connection.begin()
+				try:
+					connection.execute(text(statement), parameters)
+				except SQLAlchemyError:
+					pass
+				else:
+					raise RuntimeError(
+						"A prohibited direct key or service operation unexpectedly succeeded."
+					)
+				finally:
+					transaction.rollback()
+	finally:
+		provisioner_engine.dispose()
+
+
+def _seed_provisioning_service(
+	migrator_url: URL,
+) -> uuid.UUID:
+	service_id = uuid.uuid4()
+	engine = create_engine(migrator_url, pool_pre_ping=True)
+	try:
+		with engine.begin() as connection:
+			tenant_id = connection.execute(
+				text("SELECT id FROM public.tenants WHERE name = 'default'")
+			).scalar_one()
+			connection.execute(
+				text(
+					"INSERT INTO public.services "
+					"(id, name, environment, is_active, tenant_id) "
+					"VALUES (:id, :name, 'test', TRUE, :tenant_id)"
+				),
+				{
+					"id": service_id,
+					"name": f"key-provisioning-{uuid.uuid4()}",
+					"tenant_id": tenant_id,
+				},
+			)
+	finally:
+		engine.dispose()
+	return service_id
+
+
+def _remove_provisioning_service(
+	migrator_url: URL,
+	service_id: uuid.UUID,
+) -> None:
+	engine = create_engine(migrator_url, pool_pre_ping=True)
+	try:
+		_assert_connection_identity(
+			engine,
+			migrator_url.database or "",
+			"calmops_migrator",
+		)
+		with engine.begin() as connection:
+			connection.execute(
+				text(
+					"DELETE FROM public.service_api_keys "
+					"WHERE service_id = :service_id"
+				),
+				{"service_id": service_id},
+			)
+			deleted_service = connection.execute(
+				text("DELETE FROM public.services WHERE id = :service_id"),
+				{"service_id": service_id},
+			)
+			if deleted_service.rowcount != 1:
+				raise RuntimeError(
+					"Run-owned provisioning service cleanup was incomplete."
+				)
+	finally:
+		engine.dispose()
+
+
+def _run_disposable_provisioner_cli(
+	role_url: URL,
+	database_name: str,
+	service_id: uuid.UUID,
+	token_directory: Path,
+	admin_url: URL,
+	migrator_url: URL,
+) -> None:
+	suffix = database_name.removeprefix("calmops_test_run_")
+	token_path = token_directory / f"r1-provisioner-{suffix}.token"
+	failed_token_path = token_directory / f"r1-provisioner-failed-{suffix}.token"
+	env = os.environ.copy()
+	env["CALMOPS_KEY_PROVISIONER_DATABASE_URL"] = role_url.render_as_string(
+		hide_password=False
+	)
+	env["CALMOPS_KEY_PROVISIONER_TEST_MODE"] = "1"
+	def invoke(*arguments: str) -> subprocess.CompletedProcess[str]:
+		return subprocess.run(
+			_provisioner_cli_command(*arguments),
+			cwd=BACKEND_ROOT,
+			env=env,
+			check=False,
+			capture_output=True,
+			text=True,
+		)
+
+	try:
+		failed = invoke(
+			"create",
+			"--service-id",
+			str(uuid.uuid4()),
+			"--token-file",
+			str(failed_token_path),
+		)
+		failed_output = failed.stdout + "\n" + failed.stderr
+		failed_token_exposed = re.search(
+			r"co1\.[0-9a-f]{32}\.[0-9a-f]{64}",
+			failed_output,
+			re.ASCII,
+		) is not None
+		if failed_token_exposed:
+			raise RuntimeError(
+				"Disposable credential CLI exposed a bearer token. "
+				"Output withheld for security."
+			)
+		if failed.returncode == 0 or failed_token_path.exists():
+			raise RuntimeError(
+				"Provisioning CLI wrote a token for a nonexistent service."
+			)
+		failure_category = _provisioner_cli_failure_category(failed_output)
+		if failure_category != "INVALID_SERVICE":
+			raise RuntimeError(
+				"Nonexistent-service CLI check failed for an unexpected "
+				f"sanitized category ({failure_category})."
+			)
+
+		created = invoke(
+			"create",
+			"--service-id",
+			str(service_id),
+			"--token-file",
+			str(token_path),
+		)
+		_assert_provisioner_cli_result(created, "creation")
+		match = re.search(
+			r"Credential ([0-9a-f]{32}) created;",
+			created.stdout,
+			re.ASCII,
+		)
+		if match is None or not token_path.is_file():
+			raise RuntimeError(
+				"Provisioning CLI did not create its protected token file."
+			)
+		public_id = match.group(1)
+		token = token_path.read_text(encoding="utf-8").strip()
+		token_match = re.fullmatch(
+			r"co1\.([0-9a-f]{32})\.([0-9a-f]{64})",
+			token,
+			re.ASCII,
+		)
+		if token_match is None or token_match.group(1) != public_id:
+			raise RuntimeError(
+				"Provisioning CLI token file does not match its public key ID."
+			)
+		expected_verifier = verifier(token_match.group(2))
+		migrator_engine = create_engine(migrator_url, pool_pre_ping=True)
+		try:
+			with migrator_engine.connect() as connection:
+				credential = connection.execute(
+					text(
+						"SELECT id, service_id, verifier_hash, revoked_at "
+						"FROM public.service_api_keys "
+						"WHERE public_key_id = :public_id"
+					),
+					{"public_id": public_id},
+				).one()
+			if (
+				credential[1] != service_id
+				or credential[2] != expected_verifier
+				or credential[3] is not None
+			):
+				raise RuntimeError(
+					"Provisioned credential was not committed with its verifier."
+				)
+		finally:
+			migrator_engine.dispose()
+
+		revoked = invoke(
+			"revoke",
+			"--service-id",
+			str(service_id),
+			"--public-id",
+			public_id,
+		)
+		_assert_provisioner_cli_result(revoked, "revocation")
+		migrator_engine = create_engine(migrator_url, pool_pre_ping=True)
+		try:
+			with migrator_engine.connect() as connection:
+				credential = connection.execute(
+					text(
+						"SELECT verifier_hash, revoked_at "
+						"FROM public.service_api_keys "
+						"WHERE public_key_id = :public_id"
+					),
+					{"public_id": public_id},
+				).one()
+		finally:
+			migrator_engine.dispose()
+		if credential[0] != expected_verifier or credential[1] is None:
+			raise RuntimeError(
+				"Revocation changed the verifier or did not persist."
+			)
+	finally:
+		for path in (token_path, failed_token_path):
+			if path.exists():
+				path.unlink()
+
+	_assert_disposable_provisioner_acl(
+		admin_url,
+		database_name,
+		role_url.username or "",
+		role_url,
+		service_id,
+	)
+	print(
+		"PASS: disposable key-provisioner role, security-definer ACLs, "
+		"negative write checks, CLI create/revoke, and token-safe output."
+	)
+
+
+def _assert_provisioner_service_lock(
+	role_url: URL,
+	admin_url: URL,
+	service_id: uuid.UUID,
+) -> None:
+	role_engine = create_engine(role_url, pool_pre_ping=True)
+	admin_engine = create_engine(
+		admin_url.set(database=role_url.database),
+		pool_pre_ping=True,
+	)
+	try:
+		with Session(role_engine) as session:
+			with ThreadPoolExecutor(max_workers=1) as executor:
+				with session.begin():
+					provision_service_key(session, service_id)
+					started = threading.Event()
+					backend_pid: list[int] = []
+
+					def update_service() -> int:
+						with admin_engine.begin() as connection:
+							connection.exec_driver_sql(
+								"SET LOCAL lock_timeout = '8s'"
+							)
+							pid = connection.execute(
+								text("SELECT pg_backend_pid()")
+							).scalar_one()
+							backend_pid.append(pid)
+							started.set()
+							connection.execute(
+								text(
+									"UPDATE public.services SET is_active = FALSE "
+									"WHERE id = :service_id"
+								),
+								{"service_id": service_id},
+							)
+							return pid
+
+					future = executor.submit(update_service)
+					if not started.wait(timeout=5):
+						raise RuntimeError(
+							"Service-lock test writer did not start."
+						)
+					blocked = False
+					deadline = time.monotonic() + 5
+					while time.monotonic() < deadline:
+						if future.done():
+							break
+						with admin_engine.connect() as connection:
+							wait_event = connection.execute(
+								text(
+									"SELECT wait_event_type FROM "
+									"pg_catalog.pg_stat_activity "
+									"WHERE pid = :pid"
+								),
+								{"pid": backend_pid[0]},
+							).scalar_one_or_none()
+						if wait_event == "Lock":
+							blocked = True
+							break
+						time.sleep(0.05)
+					if not blocked:
+						raise RuntimeError(
+							"Service deactivation did not wait for the provisioning identity lock."
+						)
+				future.result(timeout=5)
+	finally:
+		role_engine.dispose()
+		admin_engine.dispose()
+
+
+def _drop_disposable_provisioner(
+	admin_engine: Engine,
+	role_name: str,
+	created_by_this_run: bool,
+) -> None:
+	if not created_by_this_run:
+		return
+	quoted_role = admin_engine.dialect.identifier_preparer.quote(role_name)
+	with admin_engine.begin() as connection:
+		connection.exec_driver_sql(f"DROP ROLE {quoted_role}")
+	with admin_engine.connect() as connection:
+		remaining = connection.execute(
+			text(
+				"SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = :role_name"
+			),
+			{"role_name": role_name},
+		).scalar_one_or_none()
+	if remaining is not None:
+		raise RuntimeError("Run-owned key provisioner role remains after cleanup.")
 
 
 def _preservation_snapshot(admin_url: URL) -> dict[str, object]:
@@ -949,12 +1601,26 @@ def run() -> int:
 	runtime_password = _read_secret(runtime_path)
 	migrator_password = _read_secret(migrator_path)
 	test_password = _read_test_password(test_path)
-	database_name = f"calmops_test_run_{uuid.uuid4().hex[:12]}"
+	run_suffix = uuid.uuid4().hex[:12]
+	database_name = f"calmops_test_run_{run_suffix}"
+	provisioner_role = f"calmops_key_provisioner_run_{run_suffix}"
+	provisioner_password = secrets.token_urlsafe(32)
 	admin_url = _url("calmops_glibc_admin", admin_password, "postgres")
 	migrator_url = _url("calmops_migrator", migrator_password, database_name)
 	runtime_url = _url("calmops_app_rw", runtime_password, database_name)
 	test_url = _url("calmops_test_rw", test_password, database_name)
-	redact_urls = (admin_url, migrator_url, runtime_url, test_url)
+	provisioner_url = _url(
+		provisioner_role,
+		provisioner_password,
+		database_name,
+	)
+	redact_urls = (
+		admin_url,
+		migrator_url,
+		runtime_url,
+		test_url,
+		provisioner_url,
+	)
 	admin_engine = create_engine(admin_url, pool_pre_ping=True)
 	autocommit_engine = create_engine(
 		admin_url,
@@ -962,8 +1628,15 @@ def run() -> int:
 		isolation_level="AUTOCOMMIT",
 	)
 	created = False
+	provisioner_created = False
 	exit_code = 1
 	preservation: dict[str, object] | None = None
+	provisioner_token_directory = _role_directory()
+	provisioner_token_paths = (
+		provisioner_token_directory / f"r1-provisioner-{run_suffix}.token",
+		provisioner_token_directory
+		/ f"r1-provisioner-failed-{run_suffix}.token",
+	)
 	try:
 		_assert_candidate(admin_engine)
 		_assert_roles(admin_engine)
@@ -1069,6 +1742,32 @@ def run() -> int:
 		finally:
 			admin_disposable_engine.dispose()
 
+		_create_disposable_provisioner(
+			admin_url,
+			database_name,
+			provisioner_role,
+			provisioner_password,
+		)
+		provisioner_created = True
+		provisioning_service_id = _seed_provisioning_service(migrator_url)
+		_run_disposable_provisioner_cli(
+			provisioner_url,
+			database_name,
+			provisioning_service_id,
+			provisioner_token_directory,
+			admin_url,
+			migrator_url,
+		)
+		_assert_provisioner_service_lock(
+			provisioner_url,
+			admin_url,
+			provisioning_service_id,
+		)
+		_remove_provisioning_service(
+			migrator_url,
+			provisioning_service_id,
+		)
+
 		test_env = os.environ.copy()
 		test_env["CALMOPS_TEST_DATABASE_URL"] = test_url.render_as_string(
 			hide_password=False
@@ -1113,6 +1812,9 @@ def run() -> int:
 			migrator_url.render_as_string(hide_password=False)
 		)
 		migration_test_env["CALMOPS_MIGRATION_TEST_DATABASE_NAME"] = database_name
+		migration_test_env[
+			"CALMOPS_MIGRATION_TEST_TELEMETRY_REVISION"
+		] = TELEMETRY_REVISION
 		migration_test_env["CALMOPS_MIGRATION_TEST_RUNTIME_DATABASE_URL"] = (
 			runtime_url.render_as_string(hide_password=False)
 		)
@@ -1138,6 +1840,16 @@ def run() -> int:
 		print(f"Migration test runner failed: {error}", file=sys.stderr)
 		exit_code = 1
 	finally:
+		for token_path in provisioner_token_paths:
+			if token_path.exists():
+				try:
+					token_path.unlink()
+				except OSError as error:
+					print(
+						"BLOCKED: run-owned provisioning token cleanup failed.",
+						file=sys.stderr,
+					)
+					exit_code = 1
 		try:
 			_drop_disposable_database(
 				admin_engine,
@@ -1150,6 +1862,20 @@ def run() -> int:
 		except (SQLAlchemyError, RuntimeError) as error:
 			print(
 				f"BLOCKED: disposable database cleanup failed: {error}",
+				file=sys.stderr,
+			)
+			exit_code = 1
+		try:
+			_drop_disposable_provisioner(
+				admin_engine,
+				provisioner_role,
+				provisioner_created,
+			)
+			if provisioner_created:
+				print("PASS: run-owned key provisioner role removed.")
+		except (SQLAlchemyError, RuntimeError) as error:
+			print(
+				f"BLOCKED: disposable provisioner cleanup failed: {error}",
 				file=sys.stderr,
 			)
 			exit_code = 1

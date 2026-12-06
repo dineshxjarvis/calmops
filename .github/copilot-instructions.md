@@ -5,9 +5,10 @@
 Project: CalmOps
 Description: Cost- and Risk-Aware AI-Assisted Incident Management and Controlled Recovery Platform.
 
-Current development phase: P3.5.1 — 100% COMPLETED foundation. P3.5.1-08-R4-R2
-permanently migrated both approved databases and completed the architecture
-freeze. Do not start P3.5.2 without separate approval.
+Current development phase: P3.5.2-R1 — reliability corrections and restricted
+credential provisioning. P3.5.1 foundation remains completed; P3.5.2 is
+BLOCKED pending R1 verification and any required separate database approval.
+Do not start P3.5.3.
 
 Backend:
 - Python 3.12.10 (verified root .venv)

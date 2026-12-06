@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.evidence import router as evidence_router
 from app.api.v1.incidents import router as incidents_router
 from app.api.v1.services import router as services_router
+from app.api.v1.telemetry import router as telemetry_router
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.redis import RedisConnectionManager
@@ -41,6 +42,7 @@ app = FastAPI(
 app.include_router(services_router)
 app.include_router(incidents_router)
 app.include_router(evidence_router)
+app.include_router(telemetry_router)
 
 # Temporary local frontend development configuration.
 app.add_middleware(

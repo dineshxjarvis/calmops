@@ -2,9 +2,11 @@ import asyncio
 import json
 import math
 import os
+import re
 import subprocess
 import time
 from collections.abc import Coroutine, Generator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -19,8 +21,10 @@ from redis.exceptions import (
 	ResponseError,
 	TimeoutError as RedisTimeoutError,
 )
+from sqlalchemy import delete, select, text
 
 from app.core.config import Settings
+from app.core.database import SessionLocal
 from app.core.redis import (
 	RedisAuthenticationError,
 	RedisConnectionManager,
@@ -36,6 +40,22 @@ from app.integrations.redis_streams import (
 	RedisStreamError,
 	RedisStreams,
 )
+from app.models.service import Service
+from app.models.service_api_key import ServiceAPIKey
+from app.models.telemetry import (
+	OutboxAttempt,
+	OutboxEvent,
+	ProcessingReceipt,
+	StreamQuarantine,
+	TelemetryEvent,
+	TelemetryEventKey,
+)
+from app.schemas.telemetry import TelemetryBatch
+from app.services.outbox_publisher import publish_claimed_batch
+from app.services.telemetry import ingest
+from app.services.telemetry_auth import verifier
+from app.services.telemetry_processing import consume_batch
+from app.testing import load_test_database_url
 
 T = TypeVar("T")
 TEST_URL = os.environ.get(
@@ -900,6 +920,173 @@ def test_redis_stream_error_hierarchy_is_consistent() -> None:
 	assert issubclass(RedisStreamError, RedisIntegrationError)
 	assert issubclass(RedisCapacityError, RedisStreamError)
 	assert issubclass(RedisPublicationOutcomeUnknown, RedisStreamError)
+
+
+def test_authenticated_telemetry_publishes_and_receives_durable_receipt() -> None:
+	_, database_name = load_test_database_url()
+	if re.fullmatch(r"calmops_test_run_[0-9a-f]{12}", database_name) is None:
+		pytest.skip("end-to-end pipeline test requires a run-unique disposable database")
+	_assert_isolated_endpoint()
+
+	stream_group = f"e2e-{uuid4().hex}"
+	stream = _new_stream(stream_group)
+	manager = RedisConnectionManager(_settings())
+	db = SessionLocal()
+	service_id = None
+	event_id = None
+	now = datetime.now(timezone.utc)
+
+	async def exercise() -> None:
+		nonlocal service_id, event_id
+		try:
+			identity = db.execute(
+				text("SELECT current_database(), current_user")
+			).one()
+			assert identity == (database_name, "calmops_test_rw")
+			await manager.connect()
+
+			service = Service(
+				name=f"e2e-{uuid4()}",
+				environment="test",
+				is_active=True,
+			)
+			db.add(service)
+			db.flush()
+			service_id = service.id
+			secret = uuid4().hex + uuid4().hex
+			public_id = uuid4().hex
+			db.add(
+				ServiceAPIKey(
+					public_key_id=public_id,
+					service_id=service.id,
+					tenant_id=service.tenant_id,
+					verifier_hash=verifier(secret),
+				)
+			)
+			db.commit()
+
+			batch = TelemetryBatch.model_validate(
+				{
+					"contract_version": "1.0",
+					"events": [
+						{
+							"kind": "log",
+							"idempotency_key": f"e2e-{uuid4().hex}",
+							"event_time": now.isoformat(),
+							"body": "pipeline acceptance",
+						}
+					],
+				}
+			)
+			response = ingest(
+				db,
+				f"Bearer co1.{public_id}.{secret}",
+				batch,
+			)
+			assert response.accepted_count == 1
+			event_id = response.results[0].event_id
+			outbox = db.scalar(
+				select(OutboxEvent).where(OutboxEvent.event_id == event_id)
+			)
+			assert outbox is not None
+			outbox.destination = stream
+			db.commit()
+
+			streams = _streams(manager)
+			await streams.create_consumer_group(
+				stream,
+				stream_group,
+				start_id="$",
+			)
+			claimed = await publish_claimed_batch(
+				db,
+				streams,
+				uuid4(),
+				datetime.now(timezone.utc),
+				batch_size=1,
+				destination=stream,
+			)
+			assert len(claimed) == 1
+			assert claimed[0].event_id == event_id
+
+			processed, quarantined = await consume_batch(
+				db,
+				streams,
+				stream,
+				stream_group,
+				"e2e-worker",
+				count=1,
+				block_ms=1,
+			)
+			assert (processed, quarantined) == (1, 0)
+			db.refresh(outbox)
+			assert outbox.state == "processed"
+			assert db.scalar(
+				select(ProcessingReceipt.id).where(
+					ProcessingReceipt.event_id == event_id
+				)
+			) is not None
+			assert (await streams.pending(stream, stream_group)).count == 0
+		finally:
+			db.rollback()
+			if service_id is not None:
+				if event_id is not None:
+					outbox_ids = select(OutboxEvent.id).where(
+						OutboxEvent.event_id == event_id
+					)
+					db.execute(
+						delete(OutboxAttempt).where(
+							OutboxAttempt.outbox_event_id.in_(outbox_ids)
+						)
+					)
+					db.execute(
+						delete(ProcessingReceipt).where(
+							ProcessingReceipt.event_id == event_id
+						)
+					)
+					db.execute(
+						delete(StreamQuarantine).where(
+							StreamQuarantine.event_id == event_id
+						)
+					)
+					db.execute(
+						delete(OutboxEvent).where(
+							OutboxEvent.event_id == event_id
+						)
+					)
+					db.execute(
+						delete(TelemetryEvent).where(
+							TelemetryEvent.event_id == event_id
+						)
+					)
+					db.execute(
+						delete(TelemetryEventKey).where(
+							TelemetryEventKey.event_id == event_id
+						)
+					)
+				db.execute(
+					delete(ServiceAPIKey).where(
+						ServiceAPIKey.service_id == service_id
+					)
+				)
+				db.execute(
+					delete(Service).where(Service.id == service_id)
+				)
+				db.commit()
+			db.close()
+			await manager.close()
+
+	_run(exercise())
+
+
+def test_invalid_stream_envelope_is_returned_for_database_quarantine() -> None:
+	entry = RedisStreams._decode_entry(
+		"calmops:telemetry",
+		"1700000000008-0",
+		{"payload": "not-json"},
+	)
+	assert entry.event_id == ""
+	assert entry.payload == {}
 
 
 def test_database_url_has_no_credential_bearing_default(

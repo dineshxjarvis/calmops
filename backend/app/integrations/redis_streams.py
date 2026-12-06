@@ -299,17 +299,24 @@ class RedisStreams:
 		entry_id: str,
 		fields: Mapping[str, str],
 	) -> StreamEntry:
+		event_id = fields.get("event_id", "")
+		if not isinstance(event_id, str):
+			event_id = ""
+
+		def reject_non_finite(value: str) -> None:
+			raise ValueError(f"non-finite JSON value: {value}")
+
 		try:
-			event_id = fields["event_id"]
-			payload = json.loads(fields["payload"])
-		except (KeyError, json.JSONDecodeError):
-			raise RedisOperationError(
-				"Redis stream entry has an invalid event envelope."
-			) from None
-		if not isinstance(payload, dict) or not event_id:
-			raise RedisOperationError(
-				"Redis stream entry has an invalid event envelope."
+			raw_payload = fields.get("payload")
+			payload = (
+				json.loads(raw_payload, parse_constant=reject_non_finite)
+				if isinstance(raw_payload, str)
+				else None
 			)
+		except (json.JSONDecodeError, ValueError):
+			payload = None
+		if not isinstance(payload, dict):
+			payload = {}
 		return StreamEntry(
 			stream=str(stream),
 			entry_id=str(entry_id),

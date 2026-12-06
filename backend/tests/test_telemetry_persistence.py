@@ -1,13 +1,16 @@
 """Persistence checks for a run-unique disposable migration database."""
 
+import asyncio
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, select, text, update
+from sqlalchemy import create_engine, delete, func, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -24,6 +27,23 @@ from app.models import (
 	Tenant,
 )
 from app.models.tenant import DEFAULT_TENANT_ID
+from app.schemas.telemetry import TelemetryBatch
+from app.integrations.redis_streams import PublishedEvent
+from app.core.config import settings
+from app.services import outbox_publisher
+from app.services.reconciliation import recover_stale_leases
+from app.services import telemetry as telemetry_service
+from app.services.telemetry import (
+	IngestionBackpressureError,
+	ingest,
+)
+from app.services.telemetry_auth import (
+	AuthenticationError,
+	authenticate,
+	generate_key,
+	revoke_service_key,
+	verifier,
+)
 
 
 _DATABASE_URL = os.environ.get("CALMOPS_MIGRATION_TEST_DATABASE_URL")
@@ -142,6 +162,73 @@ def _create_event(
 	session.add(event)
 	session.flush()
 	return event
+
+
+def _create_live_credential(engine: object) -> tuple[uuid.UUID, str, str]:
+	public_id, verifier_hash, token = generate_key()
+	secret = token.rsplit(".", maxsplit=1)[1]
+	with Session(engine) as session:
+		service = Service(
+			name=f"revocation-test-{uuid.uuid4()}",
+			environment="test",
+			is_active=True,
+		)
+		session.add(service)
+		session.flush()
+		credential = ServiceAPIKey(
+			public_key_id=public_id,
+			service_id=service.id,
+			tenant_id=service.tenant_id,
+			verifier_hash=verifier_hash,
+		)
+		session.add(credential)
+		session.commit()
+		return service.id, public_id, token
+
+
+def _delete_service_records(engine: object, service_id: uuid.UUID) -> None:
+	with Session(engine) as session:
+		event_ids = select(TelemetryEventKey.event_id).where(
+			TelemetryEventKey.service_id == service_id
+		)
+		outbox_ids = select(OutboxEvent.id).where(
+			OutboxEvent.event_id.in_(event_ids)
+		)
+		session.execute(
+			delete(OutboxAttempt).where(
+				OutboxAttempt.outbox_event_id.in_(outbox_ids)
+			)
+		)
+		session.execute(
+			delete(ProcessingReceipt).where(
+				ProcessingReceipt.event_id.in_(event_ids)
+			)
+		)
+		session.execute(
+			delete(StreamQuarantine).where(
+				StreamQuarantine.event_id.in_(event_ids)
+			)
+		)
+		session.execute(
+			delete(OutboxEvent).where(OutboxEvent.id.in_(outbox_ids))
+		)
+		session.execute(
+			delete(TelemetryEvent).where(
+				TelemetryEvent.event_id.in_(event_ids)
+			)
+		)
+		session.execute(
+			delete(TelemetryEventKey).where(
+				TelemetryEventKey.event_id.in_(event_ids)
+			)
+		)
+		session.execute(
+			delete(ServiceAPIKey).where(
+				ServiceAPIKey.service_id == service_id
+			)
+		)
+		session.execute(delete(Service).where(Service.id == service_id))
+		session.commit()
 
 
 def test_default_tenant_backfill_preserves_legacy_service_and_related_rows(
@@ -350,6 +437,8 @@ def test_runtime_and_mcp_privileges_exclude_credential_writes_and_payload_reads(
 				"has_table_privilege('calmops_app_rw', 'public.tenants', 'SELECT'), "
 				"has_table_privilege('calmops_app_rw', 'public.service_api_keys', 'SELECT'), "
 				"has_table_privilege('calmops_app_rw', 'public.service_api_keys', 'INSERT'), "
+				"has_table_privilege('calmops_app_rw', 'public.service_api_keys', 'UPDATE'), "
+				"has_table_privilege('calmops_app_rw', 'public.service_api_keys', 'DELETE'), "
 				"has_table_privilege('calmops_app_rw', 'public.telemetry_events', 'INSERT'), "
 				"has_table_privilege('calmops_mcp_ro', 'public.tenants', 'SELECT'), "
 				"has_table_privilege('calmops_mcp_ro', 'public.service_api_keys', 'SELECT'), "
@@ -358,7 +447,9 @@ def test_runtime_and_mcp_privileges_exclude_credential_writes_and_payload_reads(
 				"has_table_privilege('calmops_mcp_ro', 'public.telemetry_events', 'SELECT')"
 			)
 		).one()
-		assert privileges == (True, True, False, True, True, False, False, False)
+		assert privileges == (
+			True, True, False, False, False, True, True, False, False, False
+		)
 
 	with runtime_engine.connect() as connection:
 		assert connection.execute(
@@ -378,6 +469,619 @@ def test_runtime_and_mcp_privileges_exclude_credential_writes_and_payload_reads(
 		connection.rollback()
 
 
+def test_runtime_role_can_authenticate_with_read_only_credential_access(
+	migration_engine: object,
+	runtime_engine: object,
+) -> None:
+	secret = uuid.uuid4().hex * 2
+	public_key_id = uuid.uuid4().hex
+	now = datetime.now(timezone.utc)
+	with Session(migration_engine) as session:
+		service = Service(
+			name=f"runtime-auth-{uuid.uuid4()}",
+			environment="test",
+			is_active=True,
+		)
+		session.add(service)
+		session.flush()
+		credential = ServiceAPIKey(
+			public_key_id=public_key_id,
+			service_id=service.id,
+			tenant_id=service.tenant_id,
+			verifier_hash=verifier(secret),
+		)
+		session.add(credential)
+		session.commit()
+		service_id = service.id
+		tenant_id = service.tenant_id
+
+	with Session(runtime_engine) as session:
+		principal = authenticate(
+			session,
+			f"Bearer co1.{public_key_id}.{secret}",
+			now,
+		)
+
+	assert principal.service_id == service_id
+	assert principal.tenant_id == tenant_id
+
+
+def test_ingestion_lock_serializes_revocation_until_ingest_commits(
+	migration_engine: object,
+	runtime_engine: object,
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	service_id, _, token = _create_live_credential(migration_engine)
+	authorization = f"Bearer {token}"
+	batch = TelemetryBatch.model_validate(
+		{
+			"contract_version": "1.0",
+			"events": [
+				{
+					"kind": "log",
+					"idempotency_key": f"revoke-race-{uuid.uuid4().hex}",
+					"event_time": datetime.now(timezone.utc).isoformat(),
+					"body": "ingestion ordered before revocation",
+				}
+			],
+		}
+	)
+	persist_entered = threading.Event()
+	allow_ingest_commit = threading.Event()
+	revoke_started = threading.Event()
+	auth_transaction: dict[str, int] = {}
+	original_authenticate = telemetry_service.authenticate
+	original_persist = telemetry_service.persist
+
+	def observe_authentication(db, authorization, now):
+		principal = original_authenticate(db, authorization, now)
+		assert db.scalar(text("SHOW transaction_isolation")) == "read committed"
+		auth_transaction["backend_pid"] = db.scalar(
+			text("SELECT pg_backend_pid()")
+		)
+		auth_transaction["transaction_id"] = db.scalar(
+			text("SELECT txid_current()")
+		)
+		return principal
+
+	def pause_after_persist(*args, **kwargs):
+		db = args[0]
+		assert db.in_transaction()
+		assert db.scalar(text("SHOW transaction_isolation")) == "read committed"
+		assert db.scalar(text("SELECT pg_backend_pid()")) == auth_transaction[
+			"backend_pid"
+		]
+		assert db.scalar(text("SELECT txid_current()")) == auth_transaction[
+			"transaction_id"
+		]
+		result = original_persist(*args, **kwargs)
+		persist_entered.set()
+		if not allow_ingest_commit.wait(timeout=10):
+			raise TimeoutError("test did not release ingestion transaction")
+		return result
+
+	monkeypatch.setattr(
+		telemetry_service,
+		"authenticate",
+		observe_authentication,
+	)
+	monkeypatch.setattr(telemetry_service, "persist", pause_after_persist)
+
+	def ingest_worker():
+		with Session(runtime_engine) as session:
+			return ingest(session, authorization, batch)
+
+	def revoke_worker():
+		revoke_started.set()
+		with Session(migration_engine) as session:
+			with session.begin():
+				return revoke_service_key(
+					session,
+					service_id,
+					token.split(".")[1],
+				)
+
+	try:
+		with ThreadPoolExecutor(max_workers=2) as executor:
+			ingest_future = executor.submit(ingest_worker)
+			assert persist_entered.wait(timeout=5)
+			revoke_future = executor.submit(revoke_worker)
+			assert revoke_started.wait(timeout=5)
+			with pytest.raises(TimeoutError):
+				revoke_future.result(timeout=0.25)
+			allow_ingest_commit.set()
+			result = ingest_future.result(timeout=10)
+			assert result.accepted_count == 1
+			assert revoke_future.result(timeout=10) is True
+
+		with Session(runtime_engine) as session:
+			with pytest.raises(AuthenticationError):
+				authenticate(session, authorization, datetime.now(timezone.utc))
+		with Session(migration_engine) as session:
+			assert session.scalar(
+				select(func.count(TelemetryEventKey.event_id)).where(
+					TelemetryEventKey.service_id == service_id
+				)
+			) == 1
+	finally:
+		allow_ingest_commit.set()
+		_delete_service_records(migration_engine, service_id)
+
+
+def test_authentication_waits_for_committed_revocation(
+	migration_engine: object,
+	runtime_engine: object,
+) -> None:
+	service_id, _, token = _create_live_credential(migration_engine)
+	authorization = f"Bearer {token}"
+	revocation_started = threading.Event()
+	allow_revocation_commit = threading.Event()
+	auth_started = threading.Event()
+
+	def revoke_worker():
+		with Session(migration_engine) as session:
+			with session.begin():
+				assert revoke_service_key(
+					session,
+					service_id,
+					token.split(".")[1],
+				)
+				revocation_started.set()
+				if not allow_revocation_commit.wait(timeout=10):
+					raise TimeoutError("test did not release revocation transaction")
+
+	def authenticate_worker():
+		auth_started.set()
+		with Session(runtime_engine) as session:
+			return authenticate(
+				session,
+				authorization,
+				datetime.now(timezone.utc),
+			)
+
+	try:
+		with ThreadPoolExecutor(max_workers=2) as executor:
+			revoke_future = executor.submit(revoke_worker)
+			assert revocation_started.wait(timeout=5)
+			auth_future = executor.submit(authenticate_worker)
+			assert auth_started.wait(timeout=5)
+			with pytest.raises(TimeoutError):
+				auth_future.result(timeout=0.25)
+			allow_revocation_commit.set()
+			revoke_future.result(timeout=10)
+			with pytest.raises(AuthenticationError):
+				auth_future.result(timeout=10)
+	finally:
+		allow_revocation_commit.set()
+		_delete_service_records(migration_engine, service_id)
+
+
+def test_concurrent_runtime_ingest_is_idempotent(
+	migration_engine: object,
+	runtime_engine: object,
+) -> None:
+	public_id, verifier_hash, bearer_token = generate_key()
+	now = datetime.now(timezone.utc)
+	with Session(migration_engine) as session:
+		service = Service(
+			name=f"concurrent-ingest-{uuid.uuid4()}",
+			environment="test",
+			is_active=True,
+		)
+		session.add(service)
+		session.flush()
+		credential = ServiceAPIKey(
+			public_key_id=public_id,
+			service_id=service.id,
+			tenant_id=service.tenant_id,
+			verifier_hash=verifier_hash,
+		)
+		session.add(credential)
+		session.commit()
+		service_id = service.id
+
+	batch = TelemetryBatch.model_validate(
+		{
+			"contract_version": "1.0",
+			"events": [
+				{
+					"kind": "log",
+					"idempotency_key": f"concurrent-{uuid.uuid4().hex}",
+					"event_time": now.isoformat(),
+					"body": "same request",
+				}
+			],
+		}
+	)
+	authorization = f"Bearer {bearer_token}"
+	barrier = threading.Barrier(2)
+
+	def submit() -> str:
+		with Session(runtime_engine) as session:
+			barrier.wait(timeout=10)
+			return ingest(
+				session,
+				authorization,
+				batch,
+			).results[0].disposition
+
+	try:
+		with ThreadPoolExecutor(max_workers=2) as executor:
+			dispositions = tuple(executor.map(lambda _: submit(), range(2)))
+		assert sorted(dispositions) == ["accepted", "duplicate"]
+		with Session(migration_engine) as session:
+			event_ids = tuple(
+				session.scalars(
+					select(TelemetryEventKey.event_id).where(
+						TelemetryEventKey.service_id == service_id,
+						TelemetryEventKey.idempotency_key
+						== batch.events[0].idempotency_key,
+					)
+				)
+			)
+			assert len(event_ids) == 1
+			assert session.scalar(
+				select(func.count(OutboxEvent.id)).where(
+					OutboxEvent.event_id == event_ids[0]
+				)
+			) == 1
+			assert session.scalar(
+				select(func.count(TelemetryEvent.event_id)).where(
+					TelemetryEvent.event_id == event_ids[0]
+				)
+			) == 1
+	finally:
+		with Session(migration_engine) as session:
+			event_ids = select(TelemetryEventKey.event_id).where(
+				TelemetryEventKey.service_id == service_id
+			)
+			outbox_ids = select(OutboxEvent.id).where(
+				OutboxEvent.event_id.in_(event_ids)
+			)
+			session.execute(
+				delete(OutboxAttempt).where(
+					OutboxAttempt.outbox_event_id.in_(outbox_ids)
+				)
+			)
+			session.execute(
+				delete(ProcessingReceipt).where(
+					ProcessingReceipt.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(StreamQuarantine).where(
+					StreamQuarantine.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(OutboxEvent).where(OutboxEvent.event_id.in_(event_ids))
+			)
+			session.execute(
+				delete(TelemetryEvent).where(
+					TelemetryEvent.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(TelemetryEventKey).where(
+					TelemetryEventKey.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(ServiceAPIKey).where(
+					ServiceAPIKey.service_id == service_id
+				)
+			)
+			session.execute(delete(Service).where(Service.id == service_id))
+			session.commit()
+
+
+def test_concurrent_distinct_ingest_observes_strict_backpressure(
+	migration_engine: object,
+	runtime_engine: object,
+	monkeypatch,
+) -> None:
+	public_id, verifier_hash, bearer_token = generate_key()
+	with Session(migration_engine) as session:
+		service = Service(
+			name=f"concurrent-capacity-{uuid.uuid4()}",
+			environment="test",
+			is_active=True,
+		)
+		session.add(service)
+		session.flush()
+		session.add(
+			ServiceAPIKey(
+				public_key_id=public_id,
+				service_id=service.id,
+				tenant_id=service.tenant_id,
+				verifier_hash=verifier_hash,
+			)
+		)
+		session.commit()
+		service_id = service.id
+	monkeypatch.setattr(settings, "TELEMETRY_PENDING_OUTBOX_LIMIT", 1)
+
+	now = datetime.now(timezone.utc)
+	batches = tuple(
+		TelemetryBatch.model_validate(
+			{
+				"contract_version": "1.0",
+				"events": [
+					{
+						"kind": "log",
+						"idempotency_key": f"strict-capacity-{uuid.uuid4().hex}",
+						"event_time": now.isoformat(),
+						"body": "concurrent admission",
+					}
+				],
+			}
+		)
+		for _ in range(2)
+	)
+	barrier = threading.Barrier(2)
+
+	def submit(batch: TelemetryBatch) -> str:
+		with Session(runtime_engine) as session:
+			barrier.wait(timeout=10)
+			try:
+				return ingest(
+					session,
+					f"Bearer {bearer_token}",
+					batch,
+				).results[0].disposition
+			except IngestionBackpressureError:
+				return "backpressured"
+
+	try:
+		with ThreadPoolExecutor(max_workers=2) as executor:
+			results = tuple(executor.map(submit, batches))
+		assert sorted(results) == ["accepted", "backpressured"]
+		with Session(migration_engine) as session:
+			assert session.scalar(
+				select(func.count(OutboxEvent.id)).where(
+					OutboxEvent.destination == "calmops:telemetry",
+					OutboxEvent.state.in_(("pending", "leased", "published")),
+					OutboxEvent.event_id.in_(
+						select(TelemetryEventKey.event_id).where(
+							TelemetryEventKey.service_id == service_id
+						)
+					),
+				)
+			) == 1
+	finally:
+		with Session(migration_engine) as session:
+			event_ids = select(TelemetryEventKey.event_id).where(
+				TelemetryEventKey.service_id == service_id
+			)
+			outbox_ids = select(OutboxEvent.id).where(
+				OutboxEvent.event_id.in_(event_ids)
+			)
+			session.execute(
+				delete(OutboxAttempt).where(
+					OutboxAttempt.outbox_event_id.in_(outbox_ids)
+				)
+			)
+			session.execute(
+				delete(OutboxEvent).where(OutboxEvent.event_id.in_(event_ids))
+			)
+			session.execute(
+				delete(TelemetryEvent).where(
+					TelemetryEvent.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(TelemetryEventKey).where(
+					TelemetryEventKey.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(ServiceAPIKey).where(
+					ServiceAPIKey.service_id == service_id
+				)
+			)
+			session.execute(delete(Service).where(Service.id == service_id))
+			session.commit()
+
+
+def test_publisher_commits_lease_before_redis_and_recovers_outcome_crash(
+	migration_engine: object,
+	runtime_engine: object,
+	monkeypatch,
+) -> None:
+	now = datetime.now(timezone.utc)
+	with Session(migration_engine) as session:
+		credential, key = _create_identity(session)
+		_create_event(session, credential, key)
+		outbox = OutboxEvent(
+			event_id=key.event_id,
+			destination="calmops:telemetry",
+			event_type="telemetry.accepted",
+			schema_version="1.0",
+			available_at=now - timedelta(seconds=1),
+		)
+		session.add(outbox)
+		session.commit()
+		service_id = credential.service_id
+		event_id = key.event_id
+		outbox_id = outbox.id
+
+	publications: list[str] = []
+
+	class RecordingStreams:
+		async def publish(self, destination, event):
+			assert destination == "calmops:telemetry"
+			assert not publisher_db.in_transaction()
+			with Session(migration_engine) as verifier_session:
+				state = verifier_session.scalar(
+					select(OutboxEvent.state).where(
+						OutboxEvent.id == outbox_id
+					)
+				)
+			assert state == "leased"
+			publications.append(event.event_id)
+			return PublishedEvent(
+				event_id=event.event_id,
+				entry_id=f"1700000000100-{len(publications)}",
+			)
+
+	publisher_db = Session(runtime_engine)
+	try:
+		original_mark = outbox_publisher.mark_published
+
+		def fail_before_outcome(*args, **kwargs):
+			raise RuntimeError("simulated process failure before outcome update")
+
+		with monkeypatch.context() as scoped:
+			scoped.setattr(
+				outbox_publisher,
+				"mark_published",
+				fail_before_outcome,
+			)
+			with pytest.raises(RuntimeError, match="simulated process failure"):
+				asyncio.run(
+					outbox_publisher.publish_claimed_batch(
+						publisher_db,
+						RecordingStreams(),
+						uuid.uuid4(),
+						now,
+						batch_size=1,
+					)
+				)
+		assert outbox_publisher.mark_published is original_mark
+		assert publications == [str(event_id)]
+		assert not publisher_db.in_transaction()
+		with Session(migration_engine) as session:
+			assert session.scalar(
+				select(OutboxEvent.state).where(OutboxEvent.id == outbox_id)
+			) == "leased"
+
+		assert recover_stale_leases(
+			publisher_db,
+			now + timedelta(seconds=31),
+			max_attempts=10,
+		) == (1, 0)
+		assert not publisher_db.in_transaction()
+		claimed = asyncio.run(
+			outbox_publisher.publish_claimed_batch(
+				publisher_db,
+				RecordingStreams(),
+				uuid.uuid4(),
+				now + timedelta(seconds=32),
+				batch_size=1,
+			)
+		)
+		assert len(claimed) == 1
+		assert publications == [str(event_id), str(event_id)]
+		with Session(migration_engine) as session:
+			assert session.scalar(
+				select(OutboxEvent.state).where(OutboxEvent.id == outbox_id)
+			) == "published"
+	finally:
+		publisher_db.close()
+		with Session(migration_engine) as session:
+			event_ids = select(TelemetryEventKey.event_id).where(
+				TelemetryEventKey.service_id == service_id
+			)
+			outbox_ids = select(OutboxEvent.id).where(
+				OutboxEvent.event_id.in_(event_ids)
+			)
+			session.execute(
+				delete(OutboxAttempt).where(
+					OutboxAttempt.outbox_event_id.in_(outbox_ids)
+				)
+			)
+			session.execute(
+				delete(ProcessingReceipt).where(
+					ProcessingReceipt.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(StreamQuarantine).where(
+					StreamQuarantine.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(OutboxEvent).where(OutboxEvent.event_id.in_(event_ids))
+			)
+			session.execute(
+				delete(TelemetryEvent).where(
+					TelemetryEvent.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(TelemetryEventKey).where(
+					TelemetryEventKey.event_id.in_(event_ids)
+				)
+			)
+			session.execute(
+				delete(ServiceAPIKey).where(
+					ServiceAPIKey.service_id == service_id
+				)
+			)
+			session.execute(delete(Service).where(Service.id == service_id))
+			session.commit()
+
+
+def test_concurrent_stale_lease_recovery_is_fenced_and_delayed(
+	migration_engine: object,
+) -> None:
+	now = datetime.now(timezone.utc)
+	with Session(migration_engine) as session:
+		credential, key = _create_identity(session)
+		outbox = OutboxEvent(
+			event_id=key.event_id,
+			destination="calmops:telemetry",
+			event_type="telemetry.accepted",
+			schema_version="1.0",
+			state="leased",
+			lease_owner=uuid.uuid4(),
+			lease_generation=1,
+			lease_expires_at=now - timedelta(seconds=1),
+			attempt_count=1,
+		)
+		session.add(outbox)
+		session.commit()
+		service_id = credential.service_id
+		outbox_id = outbox.id
+
+	start = threading.Barrier(2)
+
+	def recover_once() -> tuple[int, int]:
+		with Session(migration_engine) as session:
+			start.wait(timeout=5)
+			return recover_stale_leases(
+				session,
+				now,
+				max_attempts=10,
+				random_source=lambda lower, upper: upper,
+			)
+
+	try:
+		with ThreadPoolExecutor(max_workers=2) as executor:
+			results = tuple(
+				future.result(timeout=10)
+				for future in (
+					executor.submit(recover_once),
+					executor.submit(recover_once),
+				)
+			)
+		assert sum(recovered for recovered, _ in results) == 1
+		assert sum(quarantined for _, quarantined in results) == 0
+		with Session(migration_engine) as session:
+			recovered = session.get(OutboxEvent, outbox_id)
+			assert recovered is not None
+			assert recovered.state == "pending"
+			assert recovered.attempt_count == 1
+			assert recovered.available_at == now + timedelta(seconds=1)
+			assert session.scalar(
+				select(func.count(OutboxAttempt.id)).where(
+					OutboxAttempt.outbox_event_id == outbox_id,
+					OutboxAttempt.lease_generation == 1,
+					OutboxAttempt.outcome == "lease_expired",
+				)
+			) == 1
+	finally:
+		_delete_service_records(migration_engine, service_id)
 def test_hypertable_is_partitioned_and_database_has_no_payload_retention_policy(
 	migration_engine: object,
 ) -> None:
@@ -460,6 +1164,29 @@ def _readiness_sql(stage: str) -> str:
 			line for line in sql.splitlines()
 			if not line.startswith("\\")
 		)
+	else:
+		run_database = os.environ.get(
+			"CALMOPS_MIGRATION_TEST_DATABASE_NAME",
+			"",
+		)
+		run_revision = os.environ.get(
+			"CALMOPS_MIGRATION_TEST_TELEMETRY_REVISION",
+		)
+		if run_revision is not None:
+			if (
+				re.fullmatch(r"calmops_test_run_[0-9a-f]{12}", run_database)
+				is None
+				or re.fullmatch(r"[0-9a-f]{12}", run_revision) is None
+			):
+				pytest.fail(
+					"Readiness revision override requires a run-owned disposable target."
+				)
+			permanent_revision = "'3c8d9f4e6a10'"
+			if sql.count(permanent_revision) != 2:
+				pytest.fail(
+					"Telemetry readiness SQL no longer matches the permanent revision contract."
+				)
+			sql = sql.replace(permanent_revision, f"'{run_revision}'")
 	return sql
 
 

@@ -1,6 +1,6 @@
 # CalmOps Phase 3.5 Progress
 
-Last updated: 2026-12-02
+Last updated: 2026-12-06
 
 ## Status summary
 
@@ -27,6 +27,12 @@ Last updated: 2026-12-02
 | P3.5.1-06 | Tenant-scoped telemetry persistence foundation | COMPLETED |
 | P3.5.1-07 | Deterministic detection algorithm foundation | COMPLETED |
 | P3.5.1-08 | Final foundation verification and architecture freeze | COMPLETED |
+| P3.5.2-04 | Transactional outbox publisher and retry controls | COMPLETED |
+| P3.5.2-05 | Redis consumer and durable processing receipts | COMPLETED |
+| P3.5.2-06 | Reconciliation and quarantine | COMPLETED |
+| P3.5.2-07 | End-to-end pipeline regression | COMPLETED |
+| P3.5.2 | Ingestion-to-processing operational acceptance | BLOCKED |
+| P3.5.2-R1 | Reliability corrections and restricted credential provisioning | BLOCKED |
 
 ## Approved architecture decisions
 
@@ -1299,3 +1305,123 @@ Last updated: 2026-12-02
   and test Redis remain healthy. Permanent role LOGIN attributes are restored
   only after the migration window and verification gates; no permanent role
   memberships or credentials were changed.
+
+## P3.5.2 - Telemetry Ingestion and Delivery
+
+- **Status:** BLOCKED for operational acceptance; implementation and disposable
+  regression gates passed. P3.5.3 readiness is not established.
+- **Integrated source:** Added the supplied telemetry authentication,
+  repository, service, API router and key-format test. Registered
+  `POST /api/v1/telemetry/ingest`.
+- **Correctness:** Runtime authentication no longer requests a row lock on the
+  read-only credential table. Added an authorized-session credential
+  provisioning primitive, a configurable 10,000 pending/leased outbox
+  backpressure threshold, capped exponential publish retry, fenced attempt
+  updates, poison quarantine, XAUTOCLAIM recovery cursors, and receipt commit
+  before Redis acknowledgement. Added a separate graceful-shutdown worker
+  entry point.
+- **End-to-end:** The full backend run exercised authenticated ingestion,
+  durable outbox publishing to isolated Redis Streams, consumer receipt
+  creation, acknowledgement and test-data cleanup on a run-unique disposable
+  database. Concurrent idempotency, transaction rollback, backpressure,
+  retry exhaustion, stale leases, credential role compatibility, malformed
+  messages and graceful shutdown have focused regression coverage.
+- **Migration/regression runner:** Root `.venv` only. Upgrade, downgrade and
+  re-upgrade and both readiness SQL contracts passed on the disposable
+  database. Full backend regression: 289 passed, 20 skipped. All 20 skips were
+  opt-in persistence tests requiring the dedicated migration database; that
+  suite then passed all 20. Disposable databases were removed.
+- **Preservation:** Both permanent databases remained at `3c8d9f4e6a10`.
+  `calmops` records remained services/incidents/evidence `1/1/1`;
+  `calmops_test` remained `0/0/0`. No permanent telemetry rows or credentials
+  were created. Legacy `calmops-postgres` remained stopped.
+- **Checks:** Root `.venv` compileall, pip check and `git diff --check` passed.
+- **MCP:** Used `postgres-postgres_mcp_list_connection_profiles`,
+  `postgres-postgres_mcp_connect` and `postgres-postgres_mcp_query` on the
+  approved read-only profile. The profile verified `calmops`; it denied
+  `calmops_test` connection and telemetry-table reads. The migration runner
+  independently verified both permanent database snapshots. Context7 tools
+  used earlier for FastAPI API compatibility were
+  `context7-resolve-library-id` and `context7-query-docs`.
+- **Blocker:** The runtime role intentionally cannot insert service API keys.
+  The provisioning function requires an authorized writer session, but no
+  dedicated least-privilege credential-provisioner role/ACL exists. Do not
+  use the migrator role or change permanent role grants without separate
+  approval. No permanent development credential was provisioned.
+- **Initial acceptance limitation (superseded by R1 changes):** The backlog
+  threshold was a soft admission check and concurrent requests could briefly
+  exceed it. R1 added transaction-scoped admission serialization; the final
+  disposable regression verified the admission and idempotency behavior.
+
+## P3.5.2-R1 - Reliability corrections and restricted credential provisioning
+
+- **Status:** BLOCKED only at the permanent provisioning approval gate.
+  Disposable R1 acceptance is verified; do not provision permanent roles,
+  credentials, or ACLs, and do not start P3.5.3.
+- **Changes:** Authentication and revocation share a transaction-scoped
+  advisory lock; ingestion persistence and authentication are verified in one
+  READ COMMITTED transaction. Ingestion now rolls back the complete batch on
+  failure. Reconciliation claims only due rows up to `batch_size`, persists
+  jittered retry eligibility, processes the rest of a claimed batch after an
+  individual Redis failure, and clears stale lease fields before terminal
+  quarantine. The CLI now reports allowlisted failure categories and the
+  runner distinguishes token exposure from CLI exit failure.
+- **Confirmed CLI causes:** The PowerShell ACL helper passed the directory
+  after `-Command`, so it became command text and `$args[0]` was null. The
+  protected directory itself was readable and had a protected ACL limited to
+  SYSTEM, Administrators, and the current user; no OS/security denial was
+  observed. The runner also launched the CLI as a script file, which caused
+  `ModuleNotFoundError` for `app`; it now invokes
+  `python -m scripts.provision_service_key`. Both corrected paths were
+  verified without exposing command output or secrets.
+- **Focused verification:** Root `.venv` CLI diagnostic and retry tests:
+  **10 passed**. `compileall`, `pip check`, and `git diff --check` passed.
+- **Final disposable runner:** Revision `9f3c6b7a1d20` upgraded, downgraded,
+  and re-upgraded on run-owned database `calmops_test_run_9a7ee21f023f`.
+  Credential create/revoke, nonexistent-service reason, negative ACL and
+  privilege checks, and service-lock checks passed. Full backend regression:
+  **310 passed, 25 skipped, 0 failed**. All 25 skips were the migration-only
+  tests marked as requiring the dedicated disposable migration database;
+  that suite then ran separately with **25 passed, 0 skipped, 0 failed**.
+- **Historical interim failures:** Before the final corrections, one
+  disposable run reported **6 failed, 304 passed, 25 skipped** in the backend
+  suite and **10 failed, 15 passed** in migration readiness tests. These were
+  corrected (lease-state autoflush, transaction rollback/test session use,
+  runner-owned service fixture data, and disposable readiness revision
+  substitution); the final counts above are the current validation.
+- **Disposable cleanup and permanent preservation:** The final runner removed
+  the run-owned database, provisioner role, and test-owned readiness database.
+  It verified both permanent snapshots unchanged at revision `3c8d9f4e6a10`:
+  `calmops` services/incidents/evidence **1/1/1** and `calmops_test`
+  **0/0/0**. No permanent role, ACL, credential, HBA, schema, or migration
+  changes occurred. Read-only PostgreSQL MCP confirmed the development
+  revision and 1/1/1 counts; direct MCP access to credential tables was denied.
+- **Proposed permanent permissions (not applied):** Role
+  `calmops_key_provisioner`: LOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE,
+  NOREPLICATION, NOBYPASSRLS, NOINHERIT, no memberships; CONNECT only to
+  `calmops`; public-schema USAGE only; EXECUTE only on
+  `public.calmops_provision_service_key(uuid,text,uuid,text,timestamptz)` and
+  `public.calmops_revoke_service_key(uuid,text)`. No direct credential-table,
+  service-write, telemetry-write, schema-creation, or unauthorized database
+  privileges. The disposable checks verified SECURITY DEFINER ownership by
+  `calmops_migrator`, fixed `search_path = pg_catalog, pg_temp`, PUBLIC
+  EXECUTE revocation, and effective privileges including PUBLIC.
+- **Operator CLI (no secrets):**
+  `python -m scripts.provision_service_key create --service-id <UUID> --token-file <protected-path> [--expires-in-days N]`
+  and
+  `python -m scripts.provision_service_key revoke --service-id <UUID> --public-id <32-hex-public-id>`.
+- **Editor state:** `.vscode/settings.json` already points to the root `.venv`.
+  Pylance environment update was attempted, but its environment query still
+  reported global Python 3.11.16; command-line validation used root `.venv`
+  Python 3.12.10. This editor-state mismatch does not invalidate the executed
+  tests and remains to be resolved separately if it persists in VS Code.
+- **MCP tools used in this continuation:** PostgreSQL
+  `postgres-postgres_mcp_list_connection_profiles`,
+  `postgres-postgres_mcp_connect`, `postgres-postgres_mcp_query`; Pylance
+  `pylance-mcp-server-pylancePythonEnvironments`,
+  `pylance-mcp-server-pylanceSettings`,
+  `pylance-mcp-server-pylanceUpdatePythonEnvironment`, and
+  `pylance-mcp-server-pylanceLSP`. No Context7, Exa, or Sentry tools were used.
+- **Remaining gate:** Separate approval is required before applying
+  `9f3c6b7a1d20` to either permanent database, creating the permanent
+  provisioner role, changing permanent ACLs, or provisioning credentials.

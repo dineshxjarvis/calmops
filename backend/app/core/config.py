@@ -17,6 +17,7 @@ class Settings(BaseSettings):
 	REDIS_SOCKET_TIMEOUT_SECONDS: float = Field(default=7.0, gt=0)
 	REDIS_HEALTH_CHECK_INTERVAL_SECONDS: int = Field(default=30, ge=0)
 	REDIS_MAX_CONNECTIONS: int = Field(default=20, gt=0)
+	TELEMETRY_PENDING_OUTBOX_LIMIT: int = Field(default=10_000, gt=0)
 
 	model_config = SettingsConfigDict(
 		env_file=".env",
